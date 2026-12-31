@@ -1,0 +1,121 @@
+# CAN bus error sensors. Read-only: takes the counters the ESP32 CAN controller already keeps and
+# publishes them. Never sends anything and never touches the bus.
+#
+# "CAN errors" and the rate count every error seen on the wire (bit, stuff, form, CRC, ACK), in
+# frames from this board or from the inverter. Losing arbitration is normal and is not counted.
+# Error levels follow the CAN standard: they rise with errors and fall with good frames.
+# From 128 the controller is "error passive"; when the send level passes 255 it leaves the bus.
+# All counters start at 0 when the board restarts.
+#
+# Vars: canbus_id, canbus_node_id
+
+globals:
+  - id: can_diag_dropouts
+    type: uint32_t
+    initial_value: '0'
+
+sensor:
+  - platform: template
+    name: "CAN errors"
+    id: can_diag_errors
+    device_id: canbus_${canbus_id}
+    icon: mdi:alert-circle-outline
+    accuracy_decimals: 0
+    state_class: total_increasing
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    name: "CAN error rate"             # last 60 s
+    id: can_diag_error_rate
+    device_id: canbus_${canbus_id}
+    icon: mdi:pulse
+    unit_of_measurement: errors/min
+    accuracy_decimals: 0
+    state_class: measurement
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    name: "CAN send failures"
+    id: can_diag_tx_failed
+    device_id: canbus_${canbus_id}
+    icon: mdi:upload-off-outline
+    accuracy_decimals: 0
+    state_class: total_increasing
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    name: "CAN missed frames"          # received, but the board was too slow to take them
+    id: can_diag_rx_missed
+    device_id: canbus_${canbus_id}
+    icon: mdi:download-off-outline
+    accuracy_decimals: 0
+    state_class: total_increasing
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    name: "CAN send error level"       # highest in the last 10 s
+    id: can_diag_tec
+    device_id: canbus_${canbus_id}
+    icon: mdi:gauge
+    accuracy_decimals: 0
+    state_class: measurement
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    name: "CAN receive error level"    # highest in the last 10 s
+    id: can_diag_rec
+    device_id: canbus_${canbus_id}
+    icon: mdi:gauge
+    accuracy_decimals: 0
+    state_class: measurement
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    name: "CAN dropouts"               # the controller left the bus; repeats within 1 s count once
+    id: can_diag_dropouts_sensor
+    device_id: canbus_${canbus_id}
+    icon: mdi:lan-disconnect
+    accuracy_decimals: 0
+    state_class: total_increasing
+    entity_category: diagnostic
+    update_interval: never
+
+interval:
+  - interval: 250ms
+    then:
+      - lambda: |-
+          static uint8_t tec_max = 0, rec_max = 0, ticks = 0;
+          static bool was_off = false;
+          static uint32_t ring[6] = {0};   // error total at the last six 10 s steps
+          static uint8_t filled = 0, pos = 0;
+
+          const auto s = id(${canbus_node_id}).get_status();
+          if (s.bus_error_count == canbus::CAN_STATUS_UNSET) return;   // CAN driver not running
+
+          // The driver recovers from bus-off within milliseconds, too fast to see here. ESPHome's
+          // CAN component keeps its warning up for at least 1 s after each one.
+          const bool off = s.bus_off || id(${canbus_node_id}).status_has_warning();
+          if (off && !was_off) {
+            id(can_diag_dropouts) += 1;
+            ESP_LOGW("can_diag", "CAN dropout %u", (unsigned) id(can_diag_dropouts));
+          }
+          was_off = off;
+          tec_max = std::max(tec_max, s.tx_error_counter);
+          rec_max = std::max(rec_max, s.rx_error_counter);
+
+          if (++ticks < 40) return;        // publish every 10 s
+          ticks = 0;
+          id(can_diag_errors).publish_state(s.bus_error_count);
+          id(can_diag_tx_failed).publish_state(s.tx_failed_count);
+          id(can_diag_rx_missed).publish_state(s.rx_missed_count + s.rx_overrun_count);
+          id(can_diag_dropouts_sensor).publish_state(id(can_diag_dropouts));
+          id(can_diag_tec).publish_state(tec_max);
+          id(can_diag_rec).publish_state(rec_max);
+          tec_max = rec_max = 0;
+          if (filled == 6) {
+            id(can_diag_error_rate).publish_state(s.bus_error_count - ring[pos]);
+          } else {
+            filled++;
+          }
+          ring[pos] = s.bus_error_count;
+          pos = (pos + 1) % 6;

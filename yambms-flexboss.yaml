@@ -209,6 +209,11 @@ packages:
     vars:
       canbus_id: '1'
       canbus_node_id: 'canbus_inverter_1'
+  can_diag: !include
+    file: packages/custom/yambms_can_diag.yaml
+    vars:
+      canbus_id: '1'
+      canbus_node_id: 'canbus_inverter_1'
 
   device_debug: !include
     file: packages/base/device_debug_ESP32_PSRAM.yaml
