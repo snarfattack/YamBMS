@@ -270,6 +270,9 @@ sensor:
       id: bms${bms_id}_protection_bitmask
       device_id: bms_${bms_id}
       name: "protection bitmask"
+    balancing_bitmask:   # register 0x26, the pack's own signal: bit 0 = cell 1
+      device_id: bms_${bms_id}
+      name: "balancing cells raw"
     min_voltage_cell:
       id: bms${bms_id}_min_voltage_cell
       name: "min voltage cell"
