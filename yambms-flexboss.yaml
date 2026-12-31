@@ -51,6 +51,7 @@ substitutions:
   yambms_rebulk_v: '52.8'        # 3.30 V/cell
   yambms_eoc_timer: '240'         # min; longest hold for balancing
   yambms_cutoff_timer: '180'
+  yambms_cutoff_max_below_bulk_v: '0.030'  # full only above 3.42 V/cell, so low solar is not taken for a full battery
   # FlexBoss21 battery current limit is 250 A
   yambms_max_requested_charge_current: '250'
   yambms_max_requested_discharge_current: '250'
