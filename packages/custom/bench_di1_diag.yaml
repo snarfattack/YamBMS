@@ -1,0 +1,45 @@
+# BENCH ONLY: is the SmartShunt signal on its input pin (DI1 = GPIO4, IO1 = GPIO1) upside down, or smeared by the optocoupler?
+# "DI1 signal test" times every pulse on the pin for up to 2.5 s. This blocks the board, so never use it live.
+# One bit at 19200 baud is 52 us: clean pulses are multiples of 52, and the shortest is about 52.
+# Baseline without the shunt sending: no edges.
+button:
+  - platform: template
+    name: "DI1 signal test"
+    id: di1_signal_test
+    on_press:
+      - lambda: |-
+          static uint16_t len[2][400];
+          int n[2] = {0, 0};
+          const gpio_num_t pin = (gpio_num_t) ${vedirect_rx_pin};
+          int level = gpio_get_level(pin);
+          const int64_t start = esp_timer_get_time();
+          int64_t last = start;
+          int64_t longest[2] = {0, 0};
+          while (esp_timer_get_time() - start < 2500000 && n[0] < 400 && n[1] < 400) {
+            const int now_level = gpio_get_level(pin);
+            if (now_level == level) continue;
+            const int64_t t = esp_timer_get_time();
+            const int64_t d = t - last;
+            if (d > longest[level]) longest[level] = d;
+            if (last != start && d < 2000) len[level][n[level]++] = (uint16_t) d;
+            level = now_level;
+            last = t;
+          }
+          for (int l = 0; l < 2; l++) {
+            std::sort(len[l], len[l] + n[l]);
+            if (n[l] == 0) { ESP_LOGW("di1", "%s: no short pulses", l ? "HIGH" : "LOW"); continue; }
+            ESP_LOGW("di1", "%s: %d pulses, us: shortest %u, 10%% %u, 25%% %u, middle %u, 75%% %u, longest pause %d ms",
+                     l ? "HIGH" : "LOW", n[l], len[l][0], len[l][n[l] / 10], len[l][n[l] / 4], len[l][n[l] / 2],
+                     len[l][n[l] * 3 / 4], (int) (longest[l] / 1000));
+          }
+          ESP_LOGW("di1", "Level now: %s", gpio_get_level(pin) ? "HIGH" : "LOW");
+  - platform: template
+    name: "DI1 flip signal"
+    id: di1_flip
+    on_press:
+      - lambda: |-
+          static bool inverted = true;      // what the config starts with
+          inverted = !inverted;
+          const uart_port_t port = (uart_port_t) id(uart_vedirect).get_hw_serial_number();
+          const esp_err_t e = uart_set_line_inverse(port, inverted ? UART_SIGNAL_RXD_INV : UART_SIGNAL_INV_DISABLE);
+          ESP_LOGW("di1", "UART %d inverted is now %s (%s)", (int) port, inverted ? "true" : "false", esp_err_to_name(e));

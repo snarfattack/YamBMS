@@ -1,0 +1,42 @@
+# BENCH ONLY: copies the timing of the EG4 BMS (Z02T05) that makes the FlexBOSS21 lose its 0x405.
+# On: six status frames back to back, twice a second, in place of YamBMS's one per 100 ms.
+# The simulator only reads 0x35C and 0x35E, so the contents are fixed. Always off after a restart.
+switch:
+  - platform: template
+    name: "BMS blocks test"
+    id: bench_bms_blocks
+    icon: mdi:test-tube
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+    on_turn_off:
+      - lambda: id(canbus${canbus_id}_send_canbus_data) = true;   # normal frames again
+
+canbus:
+  - id: !extend ${canbus_node_id}
+    on_frame:
+      # The 0x405 answer needs this flag. This handler must run before the one in yambms_eg4_can.yaml.
+      - can_id: 0x405
+        use_extended_id: false
+        then:
+          - lambda: if (id(bench_bms_blocks).state) id(canbus${canbus_id}_send_canbus_data) = true;
+
+interval:
+  - interval: 5ms        # upstream sets the flag again by itself every 30 s
+    then:
+      - lambda: if (id(bench_bms_blocks).state) id(canbus${canbus_id}_send_canbus_data) = false;
+  - interval: 500ms
+    then:
+      - lambda: |-
+          if (!id(bench_bms_blocks).state) return;
+          if (id(canbus${canbus_id}_active_protocol) != ${YB_PROTO_CAN_LUXPOWER}) return;
+          static const struct { uint32_t id; std::vector<uint8_t> d; } BLOCK[6] = {
+            {0x359, {0, 0, 0, 0, 12, 0xB0, 0x04, 0}},
+            {0x351, {0x30, 0x02, 0xE0, 0x2E, 0xE0, 0x2E, 0xE0, 0x01}},
+            {0x355, {80, 0, 100, 0, 0x02, 0x0D, 0xF8, 0x0C}},
+            {0x356, {0xB4, 0x14, 0, 0, 0xC8, 0, 0xBE, 0}},
+            {0x35C, {0xC0, 0, 0, 0, 0, 0, 0, 0}},
+            {0x35E, {'E', 'G', '4', '-', 'L', 'L', 0, 0}},
+          };
+          for (const auto &f : BLOCK)
+            if (id(${canbus_node_id}).send_data(f.id, false, f.d) != canbus::ERROR_OK)
+              ESP_LOGW("bench", "Block frame 0x%03X not sent: the board's own queue is full", (unsigned) f.id);

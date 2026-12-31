@@ -1,0 +1,233 @@
+# YamBMS for an EG4 FlexBoss21 + 12x EG4 LifePower4 V2 (Model 2, DIP switches)
+# Board: Waveshare ESP32-S3-POE-ETH-8DI-8DO (PoE + 12V from the battery bus)
+#
+# This is a package. The file for ESPHome Builder is builder/yambms.yaml: it holds the secrets
+# and names the tag to use, so an update only happens when that tag is changed on purpose.
+#
+# What this node does:
+#   * RS485 (uart_esp_1, 19200): link master of the 12 packs, pack 1 at DIP ID 13, packs 2-12 at
+#     their own ID (ID 1 is never used: it turns a pack into a link master).
+#   * VE.Direct on IO1 (uart_vedirect): Victron SmartShunt IP65 500A, whole-bank current/SOC.
+#   * CAN (500 kbit/s): LuxPower protocol to the FlexBoss21 (lithium brand 1, "EG4 Advanced").
+#     In Home Assistant set YamBMS "Inverter brand" = EG4 (Automatic -> LuxPower).
+#   * Pack guard: fewer than 12 BMS online for 30 s -> charge voltage capped at 53.6 V,
+#     buzzer + Home Assistant alert (packages/custom/yambms_pack_guard.yaml).
+#   * Maintenance charge switch: EG4 56 V / all-packs-full event, never reports 100 % SOC
+#     to the FlexBoss while it runs (packages/custom/yambms_maintenance_charge.yaml).
+
+esphome:
+  min_version: 2026.12.2   # CAN driver that recovers from bus-off by itself
+
+logger:
+  level: INFO
+  logs:
+    canbus: WARN   # upstream logs every 0x305 at INFO, about 10 a second
+
+ota:
+  - platform: esphome
+    encryption:        # OTA uses the api_key (Noise), ESPHome 2026.9+
+
+sha256:                # used by yambms_service.yaml; encrypted OTA no longer brings it in
+
+api:
+  reboot_timeout: 0s
+
+substitutions:
+  hostname: 'yambms'
+  friendly_name: 'YamBMS'
+  # +--------------------------------------+
+  # | YamBMS settings                      |
+  # +--------------------------------------+
+  yambms_id: '1'
+  yambms_name: 'YamBMS 1'
+  yambms_update_interval: '1s'
+  yambms_input_number_mode: 'box'
+  yambms_battery_chemistry: '1' # LFP
+  yambms_cell_count: '16'
+  # Day-to-day charge target. The periodic EG4 "full charge" to 56.0 V is done by
+  # temporarily raising "Bulk voltage" from Home Assistant (see homeassistant/).
+  yambms_bulk_v: '55.2'          # 3.45 V/cell
+  yambms_float_v: '53.6'         # 3.35 V/cell
+  yambms_rebulk_v: '52.8'        # 3.30 V/cell
+  yambms_eoc_timer: '240'         # min; longest hold for balancing
+  yambms_cutoff_timer: '180'
+  # FlexBoss21 battery current limit is 250 A
+  yambms_max_requested_charge_current: '250'
+  yambms_max_requested_discharge_current: '250'
+  # Temperature -> C-rate (x 1200 Ah bank). Final current is still capped at 250 A above.
+  yambms_charging_rate_table: |
+    {
+      { -0.1, 0.00 },
+      {  0.0, 0.05 },
+      {  5.0, 0.12 },
+      { 10.0, 0.30 },
+      { 20.0, 0.50 },
+      { 45.0, 0.50 },
+      { 50.0, 0.30 },
+      { 55.0, 0.10 },
+      { 60.0, 0.00 }
+    }
+  yambms_discharging_rate_table: |
+    {
+      {-20.0, 0.00 },
+      {-10.0, 0.30 },
+      {  0.0, 0.50 },
+      { 45.0, 0.50 },
+      { 55.0, 0.30 },
+      { 60.0, 0.00 }
+    }
+  yambms_update_service: 'true'
+  yambms_telemetry_service: 'true'   # anonymous usage stats to the YamBMS author; 'false' to opt out
+  shunt_update_interval: '3s'
+  # 12 packs on one 19200 bus: each update is one request per pack. 5 s keeps the bus
+  # well under 50 % busy. Do not go below 3 s.
+  bms_update_interval: '5s'
+  enable_led_logging: 'false'
+  enable_health_logging: 'false'
+  loop_task_stack_size: "16384"
+  # +--------------------------------------+
+  # | Site settings                        |
+  # +--------------------------------------+
+  eg4_link_baud: '19200'           # confirm with bench-test/eg4_probe.py
+  eg4_balance_trigger_v: '0.040'   # measured on factory S: cells more than 40 mV above the lowest are drained
+  eg4_balance_hold: 'true'         # hold the charge while a pack at the target is still that uneven (stock Fake Equalizing)
+  # Pack guard (packages/custom/yambms_pack_guard.yaml)
+  guard_expected_bms: '12'
+  guard_delay_s: '30'
+  guard_boot_grace_s: '120'
+  guard_action: 'cap'              # cap | stop | alert
+  guard_cap_voltage: '53.6'        # cap mode: max charge voltage while a pack is missing (3.35 V/cell)
+  guard_release_cap_if_disconnected: 'true'  # shunt check says the missing pack is out of circuit -> no cap
+  guard_xcheck_min_a: '30'         # shunt cross-check only above this bank current (A)
+  guard_xcheck_window_s: '180'     # averaging window (s)
+  guard_xcheck_mismatch_pct: '10'  # all packs online but sum of pack currents off from the shunt by > this %
+  # Maintenance charge (packages/custom/yambms_maintenance_charge.yaml) - EG4 balancing guide
+  maint_bulk_v: '56.0'
+  maint_abort_cell_v: '3.70'       # hard stop; above the 3.65 V EG4 OVP YamBMS assumes
+  maint_hold_min: '30'             # keep charging this long after the last pack went full
+  maint_max_hours: '6'
+  # EG4 brand 1 CAN additions (packages/custom/yambms_eg4_can.yaml)
+  eg4_pack_frame_gap_ms: '20'      # pack data answer: time between frames; adjustable in Home Assistant
+  eg4_rsd_hold_s: '30'             # E-stop relay stays closed this long after the last 0x300
+  eg4_rsd_relay_bit: '0'           # expander bit that drives the relay: 0 = DO1 ... 7 = DO8
+  eg4_rsd_relay_inverted: 'true'   # measured on the bench: DO1 pulls down (relay on) when its expander bit is LOW
+
+packages:
+
+  # +------------------------------------------------------------------------------+
+  # | Board                                                                         |
+  # +------------------------------------------------------------------------------+
+  board: !include packages/board/board_ESP32-S3_WS-POE-ETH-8DI-8DO.yaml
+  psram: !include packages/board/board_options_PSRAM_octal_80Mhz.yaml
+  web_server: !include packages/yambms/yambms_web_server.yaml
+
+  # +------------------------------------------------------------------------------+
+  # | EG4 link bus (RS485) - hub + 12 packs                                         |
+  # +------------------------------------------------------------------------------+
+  eg4_hub: !include
+    file: packages/bms/bms_combine_EG4_RS485_modbus.yaml
+    vars:
+      eg4_modbus_uart_id: 'uart_esp_1'
+      eg4_modbus_baud_rate: '${eg4_link_baud}'
+
+  # bms_id = YamBMS index (1..12, must be consecutive); bms_address = pack DIP ID.
+  # Packs 2-12 keep the ID they always had. Pack 1 (the old master) moves to DIP ID 13 but stays pack 1 everywhere else
+  bms1: !include
+    file: packages/bms/bms_combine_EG4_LLV2_RS485_bms_full.yaml
+    vars: { bms_id: '1', bms_name: 'EG4 01', bms_address: 13, bms_balance_trigger_voltage: '${eg4_balance_trigger_v}', bms_fake_equalizing_enabled: '${eg4_balance_hold}' }
+  bms2: !include
+    file: packages/bms/bms_combine_EG4_LLV2_RS485_bms_full.yaml
+    vars: { bms_id: '2', bms_name: 'EG4 02', bms_address: 2, bms_balance_trigger_voltage: '${eg4_balance_trigger_v}', bms_fake_equalizing_enabled: '${eg4_balance_hold}' }
+  bms3: !include
+    file: packages/bms/bms_combine_EG4_LLV2_RS485_bms_full.yaml
+    vars: { bms_id: '3', bms_name: 'EG4 03', bms_address: 3, bms_balance_trigger_voltage: '${eg4_balance_trigger_v}', bms_fake_equalizing_enabled: '${eg4_balance_hold}' }
+  bms4: !include
+    file: packages/bms/bms_combine_EG4_LLV2_RS485_bms_full.yaml
+    vars: { bms_id: '4', bms_name: 'EG4 04', bms_address: 4, bms_balance_trigger_voltage: '${eg4_balance_trigger_v}', bms_fake_equalizing_enabled: '${eg4_balance_hold}' }
+  bms5: !include
+    file: packages/bms/bms_combine_EG4_LLV2_RS485_bms_full.yaml
+    vars: { bms_id: '5', bms_name: 'EG4 05', bms_address: 5, bms_balance_trigger_voltage: '${eg4_balance_trigger_v}', bms_fake_equalizing_enabled: '${eg4_balance_hold}' }
+  bms6: !include
+    file: packages/bms/bms_combine_EG4_LLV2_RS485_bms_full.yaml
+    vars: { bms_id: '6', bms_name: 'EG4 06', bms_address: 6, bms_balance_trigger_voltage: '${eg4_balance_trigger_v}', bms_fake_equalizing_enabled: '${eg4_balance_hold}' }
+  bms7: !include
+    file: packages/bms/bms_combine_EG4_LLV2_RS485_bms_full.yaml
+    vars: { bms_id: '7', bms_name: 'EG4 07', bms_address: 7, bms_balance_trigger_voltage: '${eg4_balance_trigger_v}', bms_fake_equalizing_enabled: '${eg4_balance_hold}' }
+  bms8: !include
+    file: packages/bms/bms_combine_EG4_LLV2_RS485_bms_full.yaml
+    vars: { bms_id: '8', bms_name: 'EG4 08', bms_address: 8, bms_balance_trigger_voltage: '${eg4_balance_trigger_v}', bms_fake_equalizing_enabled: '${eg4_balance_hold}' }
+  bms9: !include
+    file: packages/bms/bms_combine_EG4_LLV2_RS485_bms_full.yaml
+    vars: { bms_id: '9', bms_name: 'EG4 09', bms_address: 9, bms_balance_trigger_voltage: '${eg4_balance_trigger_v}', bms_fake_equalizing_enabled: '${eg4_balance_hold}' }
+  bms10: !include
+    file: packages/bms/bms_combine_EG4_LLV2_RS485_bms_full.yaml
+    vars: { bms_id: '10', bms_name: 'EG4 10', bms_address: 10, bms_balance_trigger_voltage: '${eg4_balance_trigger_v}', bms_fake_equalizing_enabled: '${eg4_balance_hold}' }
+  bms11: !include
+    file: packages/bms/bms_combine_EG4_LLV2_RS485_bms_full.yaml
+    vars: { bms_id: '11', bms_name: 'EG4 11', bms_address: 11, bms_balance_trigger_voltage: '${eg4_balance_trigger_v}', bms_fake_equalizing_enabled: '${eg4_balance_hold}' }
+  bms12: !include
+    file: packages/bms/bms_combine_EG4_LLV2_RS485_bms_full.yaml
+    vars: { bms_id: '12', bms_name: 'EG4 12', bms_address: 12, bms_balance_trigger_voltage: '${eg4_balance_trigger_v}', bms_fake_equalizing_enabled: '${eg4_balance_hold}' }
+
+  # +------------------------------------------------------------------------------+
+  # | Victron SmartShunt IP65 500A on VE.Direct (IO1)                               |
+  # +------------------------------------------------------------------------------+
+  # If the shunt cannot be read, comment this block out:
+  # YamBMS then uses the summed BMS current/SOC instead.
+  shunt1: !include
+    file: packages/shunt/shunt_combine_Victron_SmartShunt_UART.yaml
+    vars:
+      shunt_id: '1'
+      shunt_name: 'SmartShunt'
+      shunt_uart_id: 'uart_vedirect'
+      # Shunt is only trusted while all 12 packs are online (a missing pack makes its SOC wrong).
+      bms_ids: '{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}'
+
+  # +------------------------------------------------------------------------------+
+  # | YamBMS core + CAN to the FlexBoss21                                           |
+  # +------------------------------------------------------------------------------+
+  yambms: !include packages/yambms/yambms.yaml
+
+  canbus1: !include
+    file: packages/yambms/yambms_canbus.yaml
+    vars:
+      canbus_id: '1'
+      canbus_name: 'CANBUS 1'          # keep: upstream dashboards expect this name
+      canbus_link_timer_enabled: 'true'
+      canbus_link_timer: '10s'
+      canbus_platform: 'esp32_can'
+      canbus_node_id: 'canbus_inverter_1'
+      canbus_bitrate: '500kbps'
+
+  # +------------------------------------------------------------------------------+
+  # | Local additions                                                               |
+  # +------------------------------------------------------------------------------+
+  pack_guard: !include packages/custom/yambms_pack_guard.yaml
+  maintenance_charge: !include packages/custom/yambms_maintenance_charge.yaml
+  eg4_can: !include
+    file: packages/custom/yambms_eg4_can.yaml
+    vars:
+      canbus_id: '1'
+      canbus_node_id: 'canbus_inverter_1'
+
+  device_debug: !include
+    file: packages/base/device_debug_ESP32_PSRAM.yaml
+    vars:
+      debug_name: 'Debug'
+      debug_update_interval: '5s'
+      debug_psram_size: '8388608'
+
+# Auto CVL (holds the runner cell at the bulk target) and Auto CCL (tapers current before a
+# cell reaches the BMS OVP, 3.65 V for EG4 in YamBMS) ship OFF upstream. Turn them on by default.
+# The HA full-charge script switches both off for the 56 V event and restores them afterwards.
+switch:
+  - id: !extend yambms${yambms_id}_switch_auto_cvl
+    restore_mode: RESTORE_DEFAULT_ON
+  - id: !extend yambms${yambms_id}_switch_auto_ccl
+    restore_mode: RESTORE_DEFAULT_ON
+
+# The EG4 hub package does not pass a flow-control pin to its UART; the 8DI-8DO's
+# RS485 transceiver needs one (GPIO21) to transmit, so add it here.
+uart:
+  - id: !extend uart_esp_1
+    flow_control_pin: ${talk_pin}

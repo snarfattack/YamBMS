@@ -1,0 +1,29 @@
+# BENCH ONLY: the full FlexBOSS build under its own name, so it cannot mix with the live "yambms"
+# device or its Home Assistant history. Never connect this board to the inverter or the packs.
+packages:
+  bms_blocks: !include   # bench only. Before flexboss: its 0x405 handler must run first
+    file: packages/custom/bench_bms_blocks.yaml
+    vars:
+      canbus_id: '1'
+      canbus_node_id: 'canbus_inverter_1'
+  flexboss: !include yambms-flexboss.yaml
+  di1_diag: !include packages/custom/bench_di1_diag.yaml   # bench only
+
+substitutions:
+  fork_url: https://github.com/snarfattack/YamBMS
+  fork_ref: flexboss21-v1
+  hostname: 'yambms-bench'
+  friendly_name: 'YamBMS bench'
+  yambms_telemetry_service: 'false'
+  yambms_update_service: 'false'
+
+esphome:
+  includes:
+    - <driver/gpio.h>
+    - <driver/uart.h>
+    - <esp_timer.h>
+    - <algorithm>
+
+api:
+  encryption:
+    key: !secret api_key

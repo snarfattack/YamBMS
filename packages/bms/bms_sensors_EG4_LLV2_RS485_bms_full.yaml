@@ -34,13 +34,14 @@ substitutions:
 # +--------------------------------------+
 
 external_components:
-  - source: github://RAR/esphome-eg4-bms@v1.1.4
+  - source: github://RAR/esphome-eg4-bms@v1.2.0
     refresh: 0s
 
 eg4_bms:
   - id: eg4_bms${bms_id}
     address: ${bms_address}
     eg4_modbus_id: ${eg4_modbus_id}
+    poll_block: single   # one 0x00 x45 read, as the pack master does; needed for max_discharge_current
     update_interval: ${bms_update_interval}
 
 # +--------------------------------------+
@@ -128,7 +129,7 @@ sensor:
       id: bms${bms_id}_capacity_remaining_ah
       device_id: bms_${bms_id}
       name: "remaining capacity"
-    full_capacity:
+    designed_capacity:   # v1.2.0 reads full_capacity from another register
       id: bms${bms_id}_battery_capacity
       device_id: bms_${bms_id}
       name: "total capacity"
@@ -148,6 +149,10 @@ sensor:
       id: bms${bms_id}_max_charge_current
       device_id: bms_${bms_id}
       name: "max charging current"
+    max_discharge_current:   # register 0x27, what the pack itself reports
+      id: bms${bms_id}_max_discharge_current
+      device_id: bms_${bms_id}
+      name: "max discharge current"
     min_cell_voltage:
       id: bms${bms_id}_min_cell_voltage
       device_id: bms_${bms_id}
@@ -319,21 +324,6 @@ sensor:
         - throttle: 10s
         - delta: 0.001
     lambda: return 2.500;
-
-  - platform: template
-    id: bms${bms_id}_max_discharge_current
-    device_id: bms_${bms_id}
-    name: "max discharge current"
-    update_interval: ${bms_update_interval}
-    accuracy_decimals: 0
-    unit_of_measurement: "A"
-    state_class: measurement
-    device_class: 'current'
-    filters:
-      - or:
-        - throttle: 10s
-        - delta: 1
-    lambda: return 200;
 
   # Charging cycle capacity - Calculated from charging cycles and battery capacity
   - platform: template

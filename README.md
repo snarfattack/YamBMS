@@ -1,3 +1,7 @@
+> **This is a modified copy of [Sleeper85/esphome-yambms](https://github.com/Sleeper85/esphome-yambms)** (YamBMS 1.8.2, commit 9796d00) for an EG4 FlexBOSS21 with 12 EG4 LifePower4 V2 packs.
+> Added: EG4 pack data on CAN, RSD latch, pack guard, maintenance charge, Waveshare 8DI-8DO board. Untested on other systems.
+> ESPHome Builder file: [builder/yambms.yaml](builder/yambms.yaml). Steps: [FLEXBOSS_INSTALL.md](FLEXBOSS_INSTALL.md).
+
 # YamBMS ( Yet another multi-BMS Merging Solution )
 
 [![Badge License: GPLv3](https://img.shields.io/badge/License-GPLv3-brightgreen.svg)](https://www.gnu.org/licenses/gpl-3.0)

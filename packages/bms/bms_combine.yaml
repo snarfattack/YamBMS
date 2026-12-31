@@ -48,7 +48,9 @@ binary_sensor:
     device_id: bms_${bms_id}
 
 interval:
-  - interval: ${yambms_update_interval}
+  # EG4 build: 50 ms, not yambms_update_interval. The BMS take turns, and ESPHome starts each timer at a
+  # random moment, so at 1 s a round of 12 took 3-10 s, and so did a charge/discharge stop. Out of turn this does nothing.
+  - interval: 50ms
     then:
       - lambda: |-
           // +-----------------------------------------------+

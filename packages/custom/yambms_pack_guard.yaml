@@ -1,0 +1,293 @@
+# Pack guard (local package, not part of upstream YamBMS)
+#
+# When a pack drops off the bus, YamBMS cannot tell whether the pack disconnected itself
+# (harmless, the others carry the load) or only its communication failed (it is still on the
+# busbar charging, with nobody watching its cells). YamBMS on its own just "uncombines" it
+# and carries on. This guard runs ON THE ESP, so it works with Home Assistant down:
+#
+#   Trigger : fewer than ${guard_expected_bms} BMS combined for ${guard_delay_s} s.
+#   Action  : set by `guard_action`
+#               cap   - clamp the charge voltage sent to the inverter to ${guard_cap_voltage} V
+#                       (53.6 V = 3.35 V/cell: flat middle of the LFP curve, far from any
+#                       cell over-voltage). Charging and discharging continue. (default)
+#               stop  - turn YamBMS "Charge enabled" off (charge current 0). Discharge continues.
+#               alert - no change to charging.
+#   Alert   : board buzzer (1 s beep every 5 s) + "Pack guard tripped" / "Pack guard status"
+#             in Home Assistant (see homeassistant/yambms_eg4_package.yaml for notifications).
+#
+# Shunt cross-check: the packs are in parallel, so the SmartShunt current should equal the sum
+# of the currents reported by the packs. Averaged over ${guard_xcheck_window_s} s while the bank
+# current is above ${guard_xcheck_min_a} A, and normalised by a slowly learned baseline taken
+# while all packs are online:
+#   * With a pack missing, the ratio tells which case it is:
+#       ~ 1.00            -> "disconnected": the pack is out of the circuit, the others carry it all
+#       ~ (N-missing)/N   -> "still connected": it is charging/discharging unmonitored
+#     and too little current -> "unknown".
+#     In cap mode the cap is applied for "still connected" and "unknown", and released while the
+#     check says "disconnected" (guard_release_cap_if_disconnected). The alert stays either way.
+#   * With all packs online, a ratio off by more than ${guard_xcheck_mismatch_pct} % for 10 min
+#     raises "Pack current mismatch" (a BMS current sensor or the shunt reading wrong, or current
+#     bypassing the shunt).
+# The check is a heuristic: one missing pack is only ~8 % of the current. Treat the result
+# as a strong hint, not proof. It needs the shunt online.
+#
+# Latched: nothing is undone automatically. When the pack is back (BMS combined = 12),
+# press "Pack guard reset" (it also re-enables the shunt "Combine enabled" switch, which YamBMS
+# turns off when a pack goes missing). In `stop` mode also turn "Charge enabled" back on.
+# "Alarm buzzer" can be switched off from HA to silence it; the guard stays tripped.
+#
+# How the cap works: YamBMS adds the global var_auto_custom_cvl (an offset reserved for custom
+# logic) to the charge voltage it computes. The guard keeps that offset at whatever negative
+# value brings the final charge voltage down to the cap, re-evaluated every second, so it holds
+# in Bulk, Float, Force Bulk or a scheduled 56 V full charge alike. It never raises the voltage.
+#
+# Vars (substitutions): guard_expected_bms, guard_delay_s, guard_boot_grace_s,
+#                       guard_action, guard_cap_voltage, guard_release_cap_if_disconnected,
+#                       guard_xcheck_min_a, guard_xcheck_window_s, guard_xcheck_mismatch_pct
+
+globals:
+  - id: pack_guard_low_since
+    type: uint32_t
+    initial_value: '0'
+  - id: pack_guard_tripped_flag
+    type: bool
+    restore_value: true          # survives a reboot: a reboot is not a fix
+    initial_value: 'false'
+  # Shunt cross-check
+  - id: pg_baseline              # learned (sum of pack currents / shunt current) with all packs online
+    type: float
+    restore_value: true
+    initial_value: '1.0'
+  - id: pg_win_shunt
+    type: float
+    initial_value: '0'
+  - id: pg_win_bms
+    type: float
+    initial_value: '0'
+  - id: pg_win_samples
+    type: int
+    initial_value: '0'
+  - id: pg_win_online
+    type: int
+    initial_value: '-1'
+  - id: pg_class                 # "", "disconnected", "connected", "unknown"
+    type: std::string
+    initial_value: '""'
+  - id: pg_mismatch_since
+    type: uint32_t
+    initial_value: '0'
+
+output:
+  - platform: ledc
+    id: board_buzzer_output
+    pin:
+      number: GPIO46
+      ignore_strapping_warning: true
+    frequency: 2700Hz
+
+switch:
+  - platform: template
+    name: "Alarm buzzer"
+    id: board_buzzer
+    device_id: ${board_id}
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+    turn_off_action:
+      - output.turn_off: board_buzzer_output
+
+binary_sensor:
+  - platform: template
+    name: "Pack guard tripped"
+    id: pack_guard_tripped
+    device_id: yambms_yambms${yambms_id}
+    device_class: problem
+    lambda: return id(pack_guard_tripped_flag);
+
+  - platform: template
+    name: "Pack current mismatch"
+    id: pack_current_mismatch
+    device_id: yambms_yambms${yambms_id}
+    device_class: problem
+
+sensor:
+  - platform: template
+    name: "Pack current match"
+    id: pack_current_match
+    device_id: yambms_yambms${yambms_id}
+    unit_of_measurement: "%"
+    accuracy_decimals: 1
+    state_class: measurement
+    icon: mdi:scale-balance
+    update_interval: never
+
+text_sensor:
+  - platform: template
+    name: "Missing pack state"
+    id: pack_guard_missing_state
+    device_id: yambms_yambms${yambms_id}
+    icon: mdi:battery-unknown
+    update_interval: never
+  - platform: template
+    name: "Pack guard status"
+    id: pack_guard_status
+    device_id: yambms_yambms${yambms_id}
+    icon: mdi:shield-alert
+    update_interval: 5s
+    lambda: |-
+      const float combined = id(yambms${yambms_id}_bms_combined).state;
+      char buf[160];
+      if (!id(pack_guard_tripped_flag)) {
+        if (std::isnan(combined)) return std::string("Starting");
+        snprintf(buf, sizeof(buf), "OK - %.0f of ${guard_expected_bms} packs%s", combined,
+                 id(pack_current_mismatch).state ? " - CURRENT MISMATCH" : "");
+      } else {
+        const char *what = strcmp("${guard_action}", "cap") == 0  ? "charge voltage capped at ${guard_cap_voltage} V" :
+                           strcmp("${guard_action}", "stop") == 0 ? "charging disabled" : "alert only";
+        const std::string &cls = id(pg_class);
+        const char *where = cls == "disconnected" ? "missing pack out of circuit" :
+                            cls == "connected"    ? "missing pack STILL CONNECTED" :
+                            cls.empty() ? "" : "connection unknown";
+        snprintf(buf, sizeof(buf), "TRIPPED - %s - %.0f of ${guard_expected_bms} packs - %s", what,
+                 std::isnan(combined) ? 0.0f : combined, where);
+      }
+      return std::string(buf);
+
+button:
+  - platform: template
+    name: "Pack guard reset"
+    device_id: yambms_yambms${yambms_id}
+    entity_category: config
+    on_press:
+      - lambda: |-
+          id(pack_guard_tripped_flag) = false;
+          id(pack_guard_low_since) = 0;
+          id(yambms${yambms_id}_var_auto_custom_cvl) = 0.0f;
+          id(pg_class) = "";
+          id(pack_guard_missing_state).publish_state("");
+          id(shunt1_switch_combine).turn_on();
+          ESP_LOGW("pack_guard", "Reset by user");
+      - switch.turn_off: board_buzzer
+
+interval:
+  # Detection
+  - interval: 2s
+    then:
+      - lambda: |-
+          const uint32_t now = millis();
+          if (now < ${guard_boot_grace_s} * 1000UL) return;   // let all packs come online after boot
+
+          const float combined = id(yambms${yambms_id}_bms_combined).state;
+          const bool short_of_packs = std::isnan(combined) || combined < ${guard_expected_bms};
+
+          if (!short_of_packs) {
+            id(pack_guard_low_since) = 0;
+            return;
+          }
+          if (id(pack_guard_low_since) == 0) {
+            id(pack_guard_low_since) = now;
+            ESP_LOGW("pack_guard", "Only %.0f of ${guard_expected_bms} BMS combined", combined);
+            return;
+          }
+          if (!id(pack_guard_tripped_flag) && now - id(pack_guard_low_since) >= ${guard_delay_s} * 1000UL) {
+            id(pack_guard_tripped_flag) = true;
+            ESP_LOGE("pack_guard", "TRIPPED (${guard_action}): %.0f of ${guard_expected_bms} BMS combined for ${guard_delay_s}s",
+                     combined);
+            if (strcmp("${guard_action}", "stop") == 0) id(yambms${yambms_id}_switch_charging).turn_off();
+            id(board_buzzer).turn_on();
+          }
+
+  # Charge-voltage cap (cap mode only). Requested CVL = YamBMS value + custom offset;
+  # keep the offset at min(0, cap - value_without_offset).
+  - interval: 1s
+    then:
+      - lambda: |-
+          if (strcmp("${guard_action}", "cap") != 0) return;
+          float &offset = id(yambms${yambms_id}_var_auto_custom_cvl);
+          const bool release = ${guard_release_cap_if_disconnected} && id(pg_class) == "disconnected";
+          if (!id(pack_guard_tripped_flag) || release) { offset = 0.0f; return; }
+          const float cvl = id(yambms${yambms_id}_requested_charge_voltage).state;
+          if (std::isnan(cvl)) return;
+          const float uncapped = cvl - offset;
+          offset = std::min(0.0f, (float) (${guard_cap_voltage}) - uncapped);
+
+  # Shunt cross-check (sum of pack currents vs SmartShunt)
+  - interval: 2s
+    then:
+      - lambda: |-
+          if (millis() < ${guard_boot_grace_s} * 1000UL) return;
+          // EDIT THESE LISTS if the number of packs changes
+          sensor::Sensor *cur[] = { id(bms1_current), id(bms2_current), id(bms3_current), id(bms4_current), id(bms5_current), id(bms6_current), id(bms7_current), id(bms8_current), id(bms9_current), id(bms10_current), id(bms11_current), id(bms12_current) };
+          binary_sensor::BinarySensor *onl[] = { id(bms1_online_status), id(bms2_online_status), id(bms3_online_status), id(bms4_online_status), id(bms5_online_status), id(bms6_online_status), id(bms7_online_status), id(bms8_online_status), id(bms9_online_status), id(bms10_online_status), id(bms11_online_status), id(bms12_online_status) };
+          const int total = sizeof(cur) / sizeof(cur[0]);
+
+          const float shunt_a = id(shunt1_current).state;
+          if (!id(shunt1_online_status).state || std::isnan(shunt_a)) {
+            id(pg_win_samples) = 0;
+            return;
+          }
+          int online = 0;
+          float sum = 0;
+          for (int i = 0; i < total; i++) {
+            if (onl[i]->state && !std::isnan(cur[i]->state)) { online++; sum += cur[i]->state; }
+          }
+          // A window only mixes samples with the same number of packs online and enough current
+          if (online != id(pg_win_online) || fabsf(shunt_a) < ${guard_xcheck_min_a} || online == 0) {
+            id(pg_win_online) = online;
+            id(pg_win_samples) = 0; id(pg_win_shunt) = 0; id(pg_win_bms) = 0;
+            if (fabsf(shunt_a) < ${guard_xcheck_min_a} && online < total && id(pack_guard_tripped_flag)
+                && id(pg_class).empty()) {
+              id(pg_class) = "unknown";
+              id(pack_guard_missing_state).publish_state("unknown - bank current too low to tell");
+            }
+            return;
+          }
+          id(pg_win_shunt) += shunt_a;
+          id(pg_win_bms) += sum;
+          if (++id(pg_win_samples) < ${guard_xcheck_window_s} / 2) return;
+
+          // Window complete
+          const float ratio = id(pg_win_bms) / id(pg_win_shunt);          // same sign: > 0
+          id(pg_win_samples) = 0; id(pg_win_shunt) = 0; id(pg_win_bms) = 0;
+          if (!(ratio > 0.3f && ratio < 1.7f)) {
+            ESP_LOGW("pack_guard", "Cross-check ratio %.3f out of range, ignored", ratio);
+            return;
+          }
+
+          if (online == total) {
+            // Learn the baseline slowly (BMS vs shunt gain/offset differences)
+            id(pg_baseline) = 0.95f * id(pg_baseline) + 0.05f * ratio;
+            const float match = ratio / id(pg_baseline);
+            id(pack_current_match).publish_state(match * 100.0f);
+            const bool off = fabsf(match - 1.0f) * 100.0f > ${guard_xcheck_mismatch_pct};
+            if (!off) { id(pg_mismatch_since) = 0; id(pack_current_mismatch).publish_state(false); }
+            else if (id(pg_mismatch_since) == 0) id(pg_mismatch_since) = millis();
+            else if (millis() - id(pg_mismatch_since) >= 600000UL) id(pack_current_mismatch).publish_state(true);
+            return;
+          }
+
+          // Some packs missing: which case is it?
+          const float match = ratio / id(pg_baseline);
+          id(pack_current_match).publish_state(match * 100.0f);
+          const int missing = total - online;
+          const float expected_connected = (float) online / total;        // their share is unaccounted for
+          const float threshold = (1.0f + expected_connected) / 2.0f;     // halfway between the two cases
+          const char *cls = match >= threshold ? "disconnected" : "connected";
+          if (id(pg_class) != cls) {
+            id(pg_class) = cls;
+            char buf[128];
+            snprintf(buf, sizeof(buf), "%s - %d missing, packs report %.0f%% of shunt current (%.0f%% if still connected)",
+                     cls, missing, match * 100.0f, expected_connected * 100.0f);
+            id(pack_guard_missing_state).publish_state(buf);
+            ESP_LOGW("pack_guard", "%s", buf);
+          }
+
+  # Beep pattern while tripped and not silenced: 1 s on, 4 s off.
+  - interval: 5s
+    then:
+      - if:
+          condition:
+            lambda: return (id(pack_guard_tripped_flag) || id(eg4_rsd_latched)) && id(board_buzzer).state;
+          then:
+            - output.set_level: { id: board_buzzer_output, level: 50% }
+            - delay: 1s
+            - output.turn_off: board_buzzer_output

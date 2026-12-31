@@ -1,0 +1,18 @@
+# Updated : 2026.12.12
+# Version : 0.1.0 (local, not part of upstream YamBMS)
+# GitHub  : https://github.com/Sleeper85/esphome-yambms
+
+# VE.Direct (Victron SmartShunt) receive-only UART for the Waveshare 8DI-8DO.
+# The SmartShunt broadcasts its text protocol once per second, so only RX is needed.
+# The RX pin is IO1, driven by a 2N3904 that inverts the signal.
+#
+# Imported by the shunt package (shunt_uart_id: 'uart_vedirect'), which passes `uart_baud_rate`.
+
+uart:
+  - id: uart_vedirect
+    rx_pin:
+      number: ${vedirect_rx_pin}
+      inverted: ${vedirect_rx_inverted}
+      mode: { input: true, pullup: true }   # the transistor on IO1 only pulls down
+    baud_rate: ${uart_baud_rate}
+    rx_buffer_size: ${uart_rx_buffer_size | default(256)}

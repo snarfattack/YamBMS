@@ -1,0 +1,329 @@
+# EG4 brand 1 additions to the inverter CAN link (local package, not part of upstream YamBMS)
+#
+# 1. Pack data: answers the inverter's all-zero 0x405 with 7 frames per pack (0x400-0x4CB).
+# 2. Shutdown (RSD): on 0x300 = 01 00 00 00 00 00 00 00
+#      * closes the E-stop relay (digital output DO1) until ${eg4_rsd_hold_s} s after the last 0x300 (the inverter repeats it ~every 10 s),
+#      * latches charge and discharge OFF, ends a maintenance charge, sounds the buzzer,
+#      * stays latched, also over a reboot, until "Inverter shutdown reset" is pressed.
+#    After a reboot the latch is still there but the relay stays OPEN until a new 0x300 arrives.
+#    Otherwise it could trip the packs again every time they are switched back on.
+#
+# The relay is a SECOND path to the packs' E-stop input (Battery-Comm pins 3/6). It does nothing if this
+# board is unpowered, hung, or off the CAN bus. It does not replace a hardwired E-stop.
+#
+# Needs: the EG4-LL name in 0x35E (yambms_canbus.yaml in this fork), yambms_pack_guard.yaml (buzzer) and
+# yambms_maintenance_charge.yaml. Frame contents: components/yambms_eg4/eg4_pack_frames.h.
+#
+# Vars (substitutions): eg4_rsd_hold_s, eg4_rsd_relay_bit, eg4_rsd_relay_inverted, eg4_pack_frame_gap_ms
+
+# The C++ helper comes from this same repository, at the same version as the rest.
+external_components:
+  - source:
+      type: git
+      url: ${fork_url}
+      ref: ${fork_ref}
+    components: [yambms_eg4]
+    refresh: 1d
+
+yambms_eg4:
+
+esphome:
+  on_boot:
+    - priority: -50        # after the switches are restored, before anything is sent on CAN
+      then:
+        - lambda: |-
+            id(eg4_pref) = global_preferences->make_preference<uint8_t>(fnv1_hash("eg4_rsd_latch"), true);
+            uint8_t s = 0;
+            if (id(eg4_pref).load(&s) && (s & 1)) {
+              id(eg4_rsd_latched) = true;
+              id(eg4_rsd_saved) = s;
+              id(yambms${yambms_id}_switch_charging).turn_off();
+              id(yambms${yambms_id}_switch_discharging).turn_off();
+              ESP_LOGE("eg4_can", "Inverter shutdown is still latched from before the reboot");
+            }
+
+globals:
+  # ---- pack data answer (the frames are in yambms_eg4::pending_answer()) ----
+  - id: eg4_answer_next
+    type: uint32_t
+    initial_value: '0'
+  - id: eg4_answer_start_ms
+    type: uint32_t
+    initial_value: '0'
+  - id: eg4_answer_last_ms
+    type: uint32_t
+    initial_value: '0'
+  - id: eg4_requests
+    type: uint32_t
+    initial_value: '0'
+  - id: eg4_answers
+    type: uint32_t
+    initial_value: '0'
+  # ---- shutdown ----
+  - id: eg4_pref               # saved at once, not on the periodic flash write: RSD may cut the power
+    type: ESPPreferenceObject
+  - id: eg4_rsd_latched
+    type: bool
+    initial_value: 'false'
+  - id: eg4_rsd_saved          # bit 0 latched, bit 1 charge was on, bit 2 discharge was on, bit 3 pack guard alarm was silenced
+    type: uint8_t
+    initial_value: '0'
+  - id: eg4_rsd_active         # 0x300 heard within the hold time
+    type: bool
+    initial_value: 'false'
+  - id: eg4_rsd_last_ms
+    type: uint32_t
+    initial_value: '0'
+
+output:
+  - platform: gpio
+    id: eg4_estop_relay
+    pin:
+      pca9554: do_expander
+      number: ${eg4_rsd_relay_bit}
+      mode: { output: true }
+      inverted: ${eg4_rsd_relay_inverted}
+
+number:
+  - platform: template
+    name: "Pack data frame spacing"
+    id: eg4_frame_gap
+    device_id: canbus_${canbus_id}
+    icon: mdi:timer-outline
+    entity_category: config
+    unit_of_measurement: ms
+    min_value: 10
+    max_value: 100
+    step: 5
+    initial_value: ${eg4_pack_frame_gap_ms}
+    optimistic: true
+    restore_value: true
+
+sensor:
+  - platform: template
+    name: "Pack data requests"
+    id: eg4_requests_sensor
+    device_id: canbus_${canbus_id}
+    accuracy_decimals: 0
+    state_class: total_increasing
+    entity_category: diagnostic
+    update_interval: 60s
+    lambda: return id(eg4_requests);
+  - platform: template
+    name: "Pack data answers"
+    id: eg4_answers_sensor
+    device_id: canbus_${canbus_id}
+    accuracy_decimals: 0
+    state_class: total_increasing
+    entity_category: diagnostic
+    update_interval: 60s
+    lambda: return id(eg4_answers);
+  - platform: template
+    name: "Pack data answer duration"
+    id: eg4_answer_ms
+    device_id: canbus_${canbus_id}
+    unit_of_measurement: ms
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    update_interval: never
+
+binary_sensor:
+  - platform: template
+    name: "Inverter shutdown latched"
+    id: eg4_rsd_latched_sensor
+    device_id: canbus_${canbus_id}
+    device_class: problem
+    lambda: return id(eg4_rsd_latched);
+  - platform: template
+    name: "Battery E-stop relay"
+    id: eg4_estop_relay_sensor
+    device_id: canbus_${canbus_id}
+    icon: mdi:electric-switch
+    lambda: return id(eg4_rsd_active) && !id(do_expander).is_failed();
+
+text_sensor:
+  - platform: template
+    name: "Inverter shutdown status"
+    id: eg4_rsd_status
+    device_id: canbus_${canbus_id}
+    icon: mdi:alert-octagon
+    update_interval: 1s
+    lambda: |-
+      std::string s = id(eg4_rsd_active)    ? "SHUTDOWN - inverter is sending it"
+                      : id(eg4_rsd_latched) ? "LATCHED - charge and discharge off, press reset"
+                                            : "OK";
+      if (id(do_expander).is_failed()) s += " - RELAY OUTPUT NOT WORKING";
+      if (id(eg4_rsd_status).state == s) return {};
+      return s;
+
+button:
+  - platform: template
+    name: "Inverter shutdown reset"
+    device_id: canbus_${canbus_id}
+    icon: mdi:lock-reset
+    entity_category: config
+    on_press:
+      - lambda: |-
+          if (!id(eg4_rsd_latched)) return;
+          // The first condition also covers the time after a reboot: listen for a repeat first.
+          if (millis() < ${eg4_rsd_hold_s} * 1000UL || id(eg4_rsd_active)) {
+            ESP_LOGW("eg4_can", "Reset refused: 0x300 must be absent for ${eg4_rsd_hold_s} s");
+            return;
+          }
+          const uint8_t s = id(eg4_rsd_saved);
+          const uint8_t clear = 0;
+          id(eg4_rsd_latched) = false;
+          id(eg4_rsd_saved) = 0;
+          id(eg4_pref).save(&clear);
+          global_preferences->sync();
+          if (s & 2) id(yambms${yambms_id}_switch_charging).turn_on();
+          if (s & 4) id(yambms${yambms_id}_switch_discharging).turn_on();
+          // A tripped pack guard keeps beeping, unless it was already silenced before the shutdown
+          if (!id(pack_guard_tripped_flag) || (s & 8)) id(board_buzzer).turn_off();
+          ESP_LOGW("eg4_can", "Inverter shutdown reset by user");
+
+canbus:
+  - id: !extend ${canbus_node_id}
+    rx_queue_len: 64       # default 5 is too small to ride out a slow main loop
+    tx_queue_len: 8
+    on_frame:
+      - can_id: 0x300
+        use_extended_id: false
+        then:
+          - lambda: |-
+              if (!yambms_eg4::is_shutdown(x)) {
+                ESP_LOGW("eg4_can", "0x300 with another payload ignored (%u bytes, first 0x%02X)", (unsigned) x.size(),
+                         x.empty() ? 0 : x[0]);
+                return;
+              }
+              // Relay first: nothing below may delay it
+              id(eg4_estop_relay).turn_on();
+              id(eg4_rsd_last_ms) = millis();
+              id(eg4_rsd_active) = true;
+              if (id(eg4_rsd_latched)) return;
+              const uint8_t s = 1 | (id(yambms${yambms_id}_switch_charging).state ? 2 : 0) |
+                                (id(yambms${yambms_id}_switch_discharging).state ? 4 : 0) |
+                                (id(pack_guard_tripped_flag) && !id(board_buzzer).state ? 8 : 0);
+              id(eg4_rsd_latched) = true;
+              id(eg4_rsd_saved) = s;
+              id(eg4_pref).save(&s);
+              global_preferences->sync();
+              id(yambms${yambms_id}_switch_charging).turn_off();
+              id(yambms${yambms_id}_switch_discharging).turn_off();
+              id(board_buzzer).turn_on();
+              ESP_LOGE("eg4_can", "0x300 SHUTDOWN from the inverter: E-stop relay closed, charge and discharge off");
+      - can_id: 0x405
+        use_extended_id: false
+        then:
+          - lambda: |-
+              if (!yambms_eg4::is_pack_data_request(x)) return;
+              if (id(canbus${canbus_id}_active_protocol) != ${YB_PROTO_CAN_LUXPOWER}) return;
+              id(eg4_requests) += 1;
+              if (!yambms_eg4::pending_answer().empty()) {
+                ESP_LOGW("eg4_can", "0x405 ignored: the last answer is still being sent");
+                return;
+              }
+              if (!id(canbus${canbus_id}_send_canbus_data) || !id(yambms${yambms_id}_var_initialized)) {
+                ESP_LOGW("eg4_can", "0x405 not answered: YamBMS has no battery data yet");
+                return;
+              }
+              // EDIT THESE LISTS if the number of packs changes. Position = pack index in the CAN ID.
+              static const size_t N = 12;
+              binary_sensor::BinarySensor *online[N] = {id(bms1_online_status), id(bms2_online_status), id(bms3_online_status), id(bms4_online_status), id(bms5_online_status), id(bms6_online_status), id(bms7_online_status), id(bms8_online_status), id(bms9_online_status), id(bms10_online_status), id(bms11_online_status), id(bms12_online_status)};
+              binary_sensor::BinarySensor *chg_ok[N] = {id(bms1_charging_allowed), id(bms2_charging_allowed), id(bms3_charging_allowed), id(bms4_charging_allowed), id(bms5_charging_allowed), id(bms6_charging_allowed), id(bms7_charging_allowed), id(bms8_charging_allowed), id(bms9_charging_allowed), id(bms10_charging_allowed), id(bms11_charging_allowed), id(bms12_charging_allowed)};
+              binary_sensor::BinarySensor *dis_ok[N] = {id(bms1_discharging_allowed), id(bms2_discharging_allowed), id(bms3_discharging_allowed), id(bms4_discharging_allowed), id(bms5_discharging_allowed), id(bms6_discharging_allowed), id(bms7_discharging_allowed), id(bms8_discharging_allowed), id(bms9_discharging_allowed), id(bms10_discharging_allowed), id(bms11_discharging_allowed), id(bms12_discharging_allowed)};
+              sensor::Sensor *volt[N] = {id(bms1_total_voltage), id(bms2_total_voltage), id(bms3_total_voltage), id(bms4_total_voltage), id(bms5_total_voltage), id(bms6_total_voltage), id(bms7_total_voltage), id(bms8_total_voltage), id(bms9_total_voltage), id(bms10_total_voltage), id(bms11_total_voltage), id(bms12_total_voltage)};
+              sensor::Sensor *curr[N] = {id(bms1_current), id(bms2_current), id(bms3_current), id(bms4_current), id(bms5_current), id(bms6_current), id(bms7_current), id(bms8_current), id(bms9_current), id(bms10_current), id(bms11_current), id(bms12_current)};
+              sensor::Sensor *soc[N] = {id(bms1_state_of_charge), id(bms2_state_of_charge), id(bms3_state_of_charge), id(bms4_state_of_charge), id(bms5_state_of_charge), id(bms6_state_of_charge), id(bms7_state_of_charge), id(bms8_state_of_charge), id(bms9_state_of_charge), id(bms10_state_of_charge), id(bms11_state_of_charge), id(bms12_state_of_charge)};
+              sensor::Sensor *soh[N] = {id(bms1_battery_soh), id(bms2_battery_soh), id(bms3_battery_soh), id(bms4_battery_soh), id(bms5_battery_soh), id(bms6_battery_soh), id(bms7_battery_soh), id(bms8_battery_soh), id(bms9_battery_soh), id(bms10_battery_soh), id(bms11_battery_soh), id(bms12_battery_soh)};
+              sensor::Sensor *cyc[N] = {id(bms1_charging_cycles_raw), id(bms2_charging_cycles_raw), id(bms3_charging_cycles_raw), id(bms4_charging_cycles_raw), id(bms5_charging_cycles_raw), id(bms6_charging_cycles_raw), id(bms7_charging_cycles_raw), id(bms8_charging_cycles_raw), id(bms9_charging_cycles_raw), id(bms10_charging_cycles_raw), id(bms11_charging_cycles_raw), id(bms12_charging_cycles_raw)};
+              sensor::Sensor *cap[N] = {id(bms1_battery_capacity), id(bms2_battery_capacity), id(bms3_battery_capacity), id(bms4_battery_capacity), id(bms5_battery_capacity), id(bms6_battery_capacity), id(bms7_battery_capacity), id(bms8_battery_capacity), id(bms9_battery_capacity), id(bms10_battery_capacity), id(bms11_battery_capacity), id(bms12_battery_capacity)};
+              sensor::Sensor *ccl[N] = {id(bms1_max_charge_current), id(bms2_max_charge_current), id(bms3_max_charge_current), id(bms4_max_charge_current), id(bms5_max_charge_current), id(bms6_max_charge_current), id(bms7_max_charge_current), id(bms8_max_charge_current), id(bms9_max_charge_current), id(bms10_max_charge_current), id(bms11_max_charge_current), id(bms12_max_charge_current)};
+              sensor::Sensor *dcl[N] = {id(bms1_max_discharge_current), id(bms2_max_discharge_current), id(bms3_max_discharge_current), id(bms4_max_discharge_current), id(bms5_max_discharge_current), id(bms6_max_discharge_current), id(bms7_max_discharge_current), id(bms8_max_discharge_current), id(bms9_max_discharge_current), id(bms10_max_discharge_current), id(bms11_max_discharge_current), id(bms12_max_discharge_current)};
+              sensor::Sensor *t1[N] = {id(bms1_temperature_sensor_1), id(bms2_temperature_sensor_1), id(bms3_temperature_sensor_1), id(bms4_temperature_sensor_1), id(bms5_temperature_sensor_1), id(bms6_temperature_sensor_1), id(bms7_temperature_sensor_1), id(bms8_temperature_sensor_1), id(bms9_temperature_sensor_1), id(bms10_temperature_sensor_1), id(bms11_temperature_sensor_1), id(bms12_temperature_sensor_1)};
+              sensor::Sensor *t2[N] = {id(bms1_temperature_sensor_2), id(bms2_temperature_sensor_2), id(bms3_temperature_sensor_2), id(bms4_temperature_sensor_2), id(bms5_temperature_sensor_2), id(bms6_temperature_sensor_2), id(bms7_temperature_sensor_2), id(bms8_temperature_sensor_2), id(bms9_temperature_sensor_2), id(bms10_temperature_sensor_2), id(bms11_temperature_sensor_2), id(bms12_temperature_sensor_2)};
+              sensor::Sensor *t3[N] = {id(bms1_temperature_sensor_3), id(bms2_temperature_sensor_3), id(bms3_temperature_sensor_3), id(bms4_temperature_sensor_3), id(bms5_temperature_sensor_3), id(bms6_temperature_sensor_3), id(bms7_temperature_sensor_3), id(bms8_temperature_sensor_3), id(bms9_temperature_sensor_3), id(bms10_temperature_sensor_3), id(bms11_temperature_sensor_3), id(bms12_temperature_sensor_3)};
+              sensor::Sensor *t4[N] = {id(bms1_temperature_sensor_4), id(bms2_temperature_sensor_4), id(bms3_temperature_sensor_4), id(bms4_temperature_sensor_4), id(bms5_temperature_sensor_4), id(bms6_temperature_sensor_4), id(bms7_temperature_sensor_4), id(bms8_temperature_sensor_4), id(bms9_temperature_sensor_4), id(bms10_temperature_sensor_4), id(bms11_temperature_sensor_4), id(bms12_temperature_sensor_4)};
+              sensor::Sensor *vmax[N] = {id(bms1_max_cell_voltage), id(bms2_max_cell_voltage), id(bms3_max_cell_voltage), id(bms4_max_cell_voltage), id(bms5_max_cell_voltage), id(bms6_max_cell_voltage), id(bms7_max_cell_voltage), id(bms8_max_cell_voltage), id(bms9_max_cell_voltage), id(bms10_max_cell_voltage), id(bms11_max_cell_voltage), id(bms12_max_cell_voltage)};
+              sensor::Sensor *vmin[N] = {id(bms1_min_cell_voltage), id(bms2_min_cell_voltage), id(bms3_min_cell_voltage), id(bms4_min_cell_voltage), id(bms5_min_cell_voltage), id(bms6_min_cell_voltage), id(bms7_min_cell_voltage), id(bms8_min_cell_voltage), id(bms9_min_cell_voltage), id(bms10_min_cell_voltage), id(bms11_min_cell_voltage), id(bms12_min_cell_voltage)};
+              sensor::Sensor *nmax[N] = {id(bms1_max_voltage_cell), id(bms2_max_voltage_cell), id(bms3_max_voltage_cell), id(bms4_max_voltage_cell), id(bms5_max_voltage_cell), id(bms6_max_voltage_cell), id(bms7_max_voltage_cell), id(bms8_max_voltage_cell), id(bms9_max_voltage_cell), id(bms10_max_voltage_cell), id(bms11_max_voltage_cell), id(bms12_max_voltage_cell)};
+              sensor::Sensor *nmin[N] = {id(bms1_min_voltage_cell), id(bms2_min_voltage_cell), id(bms3_min_voltage_cell), id(bms4_min_voltage_cell), id(bms5_min_voltage_cell), id(bms6_min_voltage_cell), id(bms7_min_voltage_cell), id(bms8_min_voltage_cell), id(bms9_min_voltage_cell), id(bms10_min_voltage_cell), id(bms11_min_voltage_cell), id(bms12_min_voltage_cell)};
+              sensor::Sensor *prot[N] = {id(bms1_protection_bitmask), id(bms2_protection_bitmask), id(bms3_protection_bitmask), id(bms4_protection_bitmask), id(bms5_protection_bitmask), id(bms6_protection_bitmask), id(bms7_protection_bitmask), id(bms8_protection_bitmask), id(bms9_protection_bitmask), id(bms10_protection_bitmask), id(bms11_protection_bitmask), id(bms12_protection_bitmask)};
+              sensor::Sensor *warn[N] = {id(bms1_warnings_bitmask), id(bms2_warnings_bitmask), id(bms3_warnings_bitmask), id(bms4_warnings_bitmask), id(bms5_warnings_bitmask), id(bms6_warnings_bitmask), id(bms7_warnings_bitmask), id(bms8_warnings_bitmask), id(bms9_warnings_bitmask), id(bms10_warnings_bitmask), id(bms11_warnings_bitmask), id(bms12_warnings_bitmask)};
+              yambms_eg4::Pack p[N];
+              yambms_eg4::Bank bank;
+              for (size_t i = 0; i < N; i++) {
+                p[i].online = online[i]->state;
+                if (p[i].online) bank.packs_online++;
+                p[i].charge_allowed = chg_ok[i]->state;
+                p[i].discharge_allowed = dis_ok[i]->state;
+                p[i].voltage = volt[i]->state;
+                p[i].current = curr[i]->state;
+                p[i].soc = soc[i]->state;
+                p[i].soh = soh[i]->state;
+                p[i].cycles = cyc[i]->state;
+                p[i].capacity = cap[i]->state;
+                p[i].max_charge_current = ccl[i]->state;
+                p[i].max_discharge_current = dcl[i]->state;
+                p[i].temperature[0] = t1[i]->state;
+                p[i].temperature[1] = t2[i]->state;
+                p[i].temperature[2] = t3[i]->state;
+                p[i].temperature[3] = t4[i]->state;
+                p[i].cell_max = vmax[i]->state;
+                p[i].cell_min = vmin[i]->state;
+                p[i].cell_max_number = nmax[i]->state;
+                p[i].cell_min_number = nmin[i]->state;
+                p[i].protection = prot[i]->state;
+                p[i].warnings = warn[i]->state;
+              }
+              bank.charge_voltage = id(yambms${yambms_id}_requested_charge_voltage).state;
+              bank.discharge_voltage = id(yambms${yambms_id}_requested_discharge_voltage).state;
+              bank.shutdown = id(eg4_rsd_latched);
+              yambms_eg4::pending_answer() = yambms_eg4::build_answer(p, N, bank);
+              id(eg4_answer_next) = 0;
+              id(eg4_answer_start_ms) = id(eg4_answer_last_ms) = millis();
+
+interval:
+  # Send the answer, one frame at a time. Late frames are never caught up in a burst.
+  - interval: 5ms
+    then:
+      - lambda: |-
+          auto &a = yambms_eg4::pending_answer();
+          if (a.empty()) return;
+          const uint32_t now = millis();
+          if (now - id(eg4_answer_start_ms) > 30000) {   // well before the next request
+            ESP_LOGW("eg4_can", "Pack data answer given up at frame %u of %u", (unsigned) id(eg4_answer_next), (unsigned) a.size());
+            a.clear();
+            return;
+          }
+          if (now - id(eg4_answer_last_ms) < (uint32_t) id(eg4_frame_gap).state) return;
+          id(eg4_answer_last_ms) = now;
+          const auto &f = a[id(eg4_answer_next)];
+          const std::vector<uint8_t> d(f.data, f.data + 8);
+          if (id(${canbus_node_id}).send_data(f.id, false, d) != canbus::ERROR_OK) return;   // same frame again next time
+          if (++id(eg4_answer_next) >= a.size()) {
+            id(eg4_answers) += 1;
+            id(eg4_answer_ms).publish_state(now - id(eg4_answer_start_ms));
+            a.clear();
+          }
+
+  # Shutdown: hold the relay, hold charge and discharge off
+  - interval: 250ms
+    then:
+      - lambda: |-
+          if (id(eg4_rsd_active)) {
+            if (millis() - id(eg4_rsd_last_ms) >= ${eg4_rsd_hold_s} * 1000UL) {
+              id(eg4_rsd_active) = false;
+              id(eg4_estop_relay).turn_off();
+              ESP_LOGW("eg4_can", "No 0x300 for ${eg4_rsd_hold_s} s: E-stop relay opened, shutdown stays latched");
+            } else {
+              id(eg4_estop_relay).turn_on();   // written again in case an I2C write was lost
+            }
+          }
+          if (!id(eg4_rsd_latched)) return;
+          if (id(yambms${yambms_id}_switch_charging).state) id(yambms${yambms_id}_switch_charging).turn_off();
+          if (id(yambms${yambms_id}_switch_discharging).state) id(yambms${yambms_id}_switch_discharging).turn_off();
+          if (id(maint_charge).state) {
+            id(maint_stop_reason) = "ABORTED: shutdown from the inverter";
+            id(maint_charge).turn_off();
+          }

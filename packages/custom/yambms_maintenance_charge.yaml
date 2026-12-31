@@ -1,0 +1,163 @@
+# Maintenance charge (local package, not part of upstream YamBMS)
+#
+# EG4 Battery Balancing Guide, closed loop: charge the whole bank at 56 V until EVERY pack
+# is full, without interrupting the charge. "Full" is the pack's own flag (protection register
+# 0x1B, bit 0x1000), not 100 % SOC: packs were seen counting up to 100 % at only 53.7 V. This switch runs that event on the ESP,
+# so it keeps working (and stays safe) even if Home Assistant goes away mid-event.
+#
+# While "Maintenance charge" is ON:
+#   * Bulk voltage -> ${maint_bulk_v} V, Auto CVL OFF (YamBMS keeps asking for the full voltage),
+#     Force Bulk ON. Auto CCL is left as it is.
+#   * YamBMS is held in Bulk: its own Cut-Off / EOC / Float transitions are cancelled.
+#   * SOC sent to the FlexBoss is held at 98 % (YamBMS's own rule while not at EOC), so the
+#     inverter never sees 100 % and keeps charging. The packs' own BMS taper and stop themselves
+#     (0.25C above 95 %, 0.05C above 99 %).
+# It turns itself OFF when:
+#   * complete : ${maint_hold_min} min after the last of the 12 packs went full (top-balance hold). The flag can
+#                clear within seconds, so each pack's is remembered for the whole run,
+#   * abort    : any cell >= ${maint_abort_cell_v} V, or the pack guard trips,
+#   * timeout  : after ${maint_max_hours} h; the result then names the packs that never went full,
+#   * or you switch it off. Reboot also ends it (restore_mode ALWAYS_OFF).
+# Turning OFF restores the Bulk voltage and Auto CVL state that were set before it started.
+# The reason is published in "Maintenance charge result".
+#
+# Vars (substitutions): maint_bulk_v, maint_abort_cell_v, maint_hold_min, maint_max_hours
+
+globals:
+  - id: maint_started_ms
+    type: uint32_t
+    initial_value: '0'
+  - id: maint_all_full_since_ms
+    type: uint32_t
+    initial_value: '0'
+  - id: maint_full_packs          # bit 0 = BMS 1 ... bit 11 = BMS 12: went full during this run
+    type: uint16_t
+    initial_value: '0'
+  - id: maint_saved_bulk_v
+    type: float
+    initial_value: 'NAN'
+  - id: maint_saved_auto_cvl
+    type: bool
+    initial_value: 'true'
+  - id: maint_stop_reason
+    type: std::string
+    initial_value: '"stopped by user"'
+
+text_sensor:
+  - platform: template
+    name: "Maintenance charge result"
+    id: maint_result
+    device_id: yambms_yambms${yambms_id}
+    icon: mdi:battery-sync
+
+switch:
+  - platform: template
+    name: "Maintenance charge"
+    id: maint_charge
+    device_id: yambms_yambms${yambms_id}
+    icon: mdi:battery-sync
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+    turn_on_action:
+      - lambda: |-
+          if (id(pack_guard_tripped_flag)) {
+            ESP_LOGW("maint", "Refused: pack guard is tripped");
+            id(maint_stop_reason) = "refused: pack guard tripped";
+            return;                                   // maint_started_ms stays 0: switched back off within 1 s
+          }
+          id(maint_saved_bulk_v) = id(yambms${yambms_id}_bulk_voltage).state;
+          id(maint_saved_auto_cvl) = id(yambms${yambms_id}_switch_auto_cvl).state;
+          id(maint_started_ms) = millis();
+          id(maint_all_full_since_ms) = 0;
+          id(maint_full_packs) = 0;
+          id(maint_stop_reason) = "stopped by user";
+          id(yambms${yambms_id}_switch_auto_cvl).turn_off();
+          auto call = id(yambms${yambms_id}_bulk_voltage).make_call();
+          call.set_value(${maint_bulk_v});
+          call.perform();
+          id(yambms${yambms_id}_switch_force_bulk).turn_on();
+          id(maint_result).publish_state("running");
+          ESP_LOGW("maint", "Maintenance charge started: bulk ${maint_bulk_v} V, Auto CVL off");
+    turn_off_action:
+      - lambda: |-
+          if (id(maint_started_ms) == 0) {                // refused, never really started
+            id(maint_result).publish_state(id(maint_stop_reason));
+            return;
+          }
+          id(maint_started_ms) = 0;
+          if (!std::isnan(id(maint_saved_bulk_v))) {
+            auto call = id(yambms${yambms_id}_bulk_voltage).make_call();
+            call.set_value(id(maint_saved_bulk_v));
+            call.perform();
+          }
+          if (id(maint_saved_auto_cvl)) id(yambms${yambms_id}_switch_auto_cvl).turn_on();
+          id(yambms${yambms_id}_switch_force_bulk).turn_off();
+          id(maint_result).publish_state(id(maint_stop_reason));
+          ESP_LOGW("maint", "Maintenance charge ended: %s", id(maint_stop_reason).c_str());
+
+interval:
+  # Hold YamBMS in Bulk and never let it report 100 % while the event runs
+  - interval: 1s
+    then:
+      - lambda: |-
+          if (!id(maint_charge).state) return;
+          if (id(maint_started_ms) == 0) { id(maint_charge).turn_off(); return; }   // refused start
+          id(yambms${yambms_id}_var_eoc) = false;      // SOC sent to the inverter stays <= 98 %
+          std::string &st = id(yambms${yambms_id}_var_charge_status);
+          if (st == "Cut-Off" || st == "EOC" || st == "Float") {
+            id(yambms${yambms_id}_script_stop_timers).execute();
+            ESP_LOGI("maint", "YamBMS went to %s - held in Bulk", st.c_str());
+            st = "Bulk";
+          }
+          // Remember every pack that says it is full. EDIT THIS LIST if the number of packs changes
+          sensor::Sensor *prot[] = { id(bms1_protection_bitmask), id(bms2_protection_bitmask), id(bms3_protection_bitmask), id(bms4_protection_bitmask), id(bms5_protection_bitmask), id(bms6_protection_bitmask), id(bms7_protection_bitmask), id(bms8_protection_bitmask), id(bms9_protection_bitmask), id(bms10_protection_bitmask), id(bms11_protection_bitmask), id(bms12_protection_bitmask) };
+          uint16_t full = id(maint_full_packs);
+          for (int i = 0; i < 12; i++)
+            if (!std::isnan(prot[i]->state) && ((uint32_t) prot[i]->state & 0x1000)) full |= 1u << i;
+          if (full != id(maint_full_packs)) {
+            id(maint_full_packs) = full;
+            char buf[40];
+            snprintf(buf, sizeof(buf), "running: %d of 12 packs went full", __builtin_popcount(full));
+            id(maint_result).publish_state(buf);
+          }
+
+  # Completion / abort / timeout
+  - interval: 5s
+    then:
+      - lambda: |-
+          if (!id(maint_charge).state || id(maint_started_ms) == 0) return;
+          const uint32_t now = millis();
+          std::string reason;
+
+          const float max_cell = id(yambms${yambms_id}_max_cell_voltage).state;
+          if (!std::isnan(max_cell) && max_cell >= ${maint_abort_cell_v})
+          {
+            char buf[48];
+            snprintf(buf, sizeof(buf), "ABORTED: a cell reached %.3f V", max_cell);
+            reason = buf;
+          }
+          else if (id(pack_guard_tripped_flag))
+            reason = "ABORTED: pack guard tripped";
+          else if (now - id(maint_started_ms) >= ${maint_max_hours} * 3600000UL)
+          {
+            reason = "timeout after ${maint_max_hours} h - ";
+            reason += id(maint_full_packs) == 0x0FFF ? "during the final hold" : "never went full: BMS";
+            for (int i = 0; i < 12; i++)
+              if (!(id(maint_full_packs) & (1u << i))) reason += " " + std::to_string(i + 1);
+          }
+          else {
+            const uint16_t missing = 0x0FFF & ~id(maint_full_packs);
+            if (missing == 0) {
+              if (id(maint_all_full_since_ms) == 0) {
+                id(maint_all_full_since_ms) = now;
+                ESP_LOGW("maint", "All packs went full - holding ${maint_hold_min} min for balancing");
+                id(maint_result).publish_state("all packs went full, holding");
+              } else if (now - id(maint_all_full_since_ms) >= ${maint_hold_min} * 60000UL)
+                reason = "complete: all packs went full + ${maint_hold_min} min hold";
+            }
+          }
+
+          if (!reason.empty()) {
+            id(maint_stop_reason) = reason;
+            id(maint_charge).turn_off();
+          }

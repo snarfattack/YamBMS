@@ -1,0 +1,95 @@
+# Updated : 2026.12.12
+# Version : 0.1.0 (local, not part of upstream YamBMS)
+# GitHub  : https://github.com/Sleeper85/esphome-yambms
+
+# YamBMS ( Yet another multi-BMS Merging Solution )
+
+# This YAML is free software: you can redistribute it and/or
+# modify it under the terms of the GNU General Public License
+# as published by the Free Software Foundation, either version 3
+# of the License, or (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+# See the GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/gpl.html>.
+
+# Waveshare ESP32-S3-POE-ETH-8DI-8DO (SKU 32108)
+# https://www.waveshare.com/wiki/ESP32-S3-POE-ETH-8DI-8DO
+#
+# ESP32-S3-WROOM-1U-N16R8 : 16MB flash, 8MB octal PSRAM
+# W5500 Ethernet + 802.3af PoE, isolated RS485, isolated CAN, 8 opto DI, 8 DO (via I/O expander)
+#
+# GPIO map (Waveshare wiki):
+#   RS485      TX 17 / RX 18 / direction (RTS) 21
+#   CAN        TX 2  / RX 3
+#   W5500      INT 12 / MOSI 13 / MISO 14 / SCLK 15 / CS 16 / RST 39
+#   DI1..DI8   GPIO4 .. GPIO11 (optocoupler inputs)
+#   RGB LED 38, buzzer 46, RTC I2C SDA 42 / SCL 41 / INT 40, TF card 45/47/48, BOOT 0
+#   DO1..DO8   TCA9554 I/O expander at I2C 0x20, bits 0..7 (open-collector outputs, sink only)
+#   GPIO35-37 are used by the octal PSRAM: never assign them.
+#
+# Interfaces exposed to YamBMS:
+#   uart_esp_1         -> onboard RS485 (EG4 battery link bus). Pass `uart_flow_control_pin: ${talk_pin}`.
+#   uart_vedirect      -> Victron VE.Direct RX-only on IO1 (see board_options_itf_uart_vedirect.yaml)
+#   canbus_esp32_can   -> onboard CAN (inverter)
+
+substitutions:
+  board_chip: "ESP32-S3" # N16R8
+  board_name: "WS POE-ETH-8DI-8DO"
+  # uart_esp_1               RS485 port
+  tx_pin_1: '17'
+  rx_pin_1: '18'
+  talk_pin: '21'
+  # VE.Direct receive on IO1 (GPIO1) through a 2N3904. The opto inputs smear 19200 baud (measured on DI1, 2026-12-28).
+  # IO1 is NOT isolated: this ties the shunt's ground (battery negative) to the board's ground.
+  vedirect_rx_pin: '1'
+  vedirect_rx_inverted: 'true'   # the transistor inverts the signal
+  # canbus_esp32_can         CAN port
+  tx_pin_4: '2'
+  rx_pin_4: '3'
+  # LOOP_TASK_STACK
+  loop_task_stack_size: "16384" # 12+ BMS on one node, see LOOP_TASK_STACK.md
+
+packages:
+  device_base: !include ../base/device_base.yaml
+  device_base_ethernet: !include ../base/device_base_ethernet.yaml
+  no_led_control: !include board_options_no_led_control.yaml
+
+esp32:
+  variant: esp32s3
+  flash_size: 16MB
+  cpu_frequency: 240MHz
+  framework:
+    type: esp-idf
+    advanced:
+      loop_task_stack_size: ${loop_task_stack_size}
+
+ethernet:
+  id: my_network
+  type: W5500
+  mosi_pin: 13
+  miso_pin: 14
+  clk_pin: 15
+  cs_pin: 16
+  reset_pin: 39
+  interrupt_pin: 12
+  clock_speed: 25MHz
+
+# Digital outputs DO1..DO8
+i2c:
+  - id: board_i2c
+    sda: 42
+    scl: 41
+    frequency: 400kHz
+
+pca9554:
+  - id: do_expander
+    i2c_id: board_i2c
+    address: 0x20
+
+logger:
+  baud_rate: 0 # frees UART0 and avoids some bugs like "BLE client with RS485 modbus"

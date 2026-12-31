@@ -496,7 +496,12 @@ interval:
                             // Deye BAT SE-G5.1 Pro-B (EVE 100Ah) reply :
                             return {0x44, 0x59, 0x30, 0x30, 0x31, 0x03, 0xE8, 0x03}; // Deye PCS
 
-                          // Victron and LuxPower : YamBMS
+                          case ${YB_PROTO_CAN_LUXPOWER}:
+                            // FAAB-2727 only asks for pack data (0x405) if the name starts with EG4-LL
+                            ESP_LOGD("canbus_debug", "send can_id: 0x35E ASCII : EG4-LL");
+                            return {0x45, 0x47, 0x34, 0x2D, 0x4C, 0x4C, 0x00, 0x00}; // EG4-LL
+
+                          // Victron : YamBMS
                           default:
                             ESP_LOGD("canbus_debug", "send can_id: 0x35E ASCII : YamBMS");
                             return {0x59, 0x61, 0x6D, 0x42, 0x4D, 0x53, 0x00, 0x00}; // YamBMS
