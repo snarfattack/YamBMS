@@ -4,7 +4,7 @@ Until the relay is in: **pressing RSD does not shut down the batteries.** Use th
 
 ## 1. Files into Home Assistant (nothing changes yet)
 1. ESPHome Builder: New device, any name, then replace its whole YAML with `builder/yambms.yaml` from this repo.
-2. ESPHome Builder > Secrets: keep `api_key` as it is. Add `web_server_username` and `web_server_password`, your choice.
+2. ESPHome Builder > Secrets: keep `api_key` as it is. Add a web page username and password. The names must match the `!secret` names in the YAML.
 3. On the new card choose Validate. Keep the old card: it is the way back.
 
 ## 2. Make it safe

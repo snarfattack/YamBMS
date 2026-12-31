@@ -28,8 +28,8 @@ web_server:
   # ota: false
   auth:
     type: digest
-    username: !secret web_server_username
-    password: !secret web_server_password
+    username: ${web_server_username}   # set in the main YAML
+    password: ${web_server_password}
   # Sorting groups
   sorting_groups:
     # YamBMS - Requested values

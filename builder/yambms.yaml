@@ -1,11 +1,13 @@
 # The only file ESPHome Builder needs. Everything else comes from GitHub.
 #
 # Update: change fork_ref to a newer tag, then Install. Roll back: put the old tag back.
-# Secrets needed in Builder: api_key, web_server_username, web_server_password.
+# The three !secret names below must match the names in Builder's Secrets.
 
 substitutions:
   fork_url: https://github.com/snarfattack/YamBMS
   fork_ref: flexboss21-v1
+  web_server_username: !secret yambms_web_server_username
+  web_server_password: !secret yambms_web_server_password
   # Settings from yambms-flexboss.yaml can be overridden here, for example:
   # yambms_bulk_v: '55.2'
 
