@@ -11,6 +11,11 @@ substitutions:
   # Settings from yambms-flexboss.yaml can be overridden here, for example:
   # yambms_bulk_v: '55.2'
 
+# Builder compiles on the Home Assistant machine. Without this it uses every processor there
+# and Home Assistant stops responding until the build is done.
+esphome:
+  compile_process_limit: 2
+
 packages:
   yambms:
     url: ${fork_url}
