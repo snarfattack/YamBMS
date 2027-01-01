@@ -107,6 +107,14 @@ substitutions:
   maint_abort_cell_v: '3.70'       # hard stop; above the 3.65 V EG4 OVP YamBMS assumes
   maint_hold_min: '30'             # keep charging this long after the last pack went full
   maint_max_hours: '6'
+  # Automatic full reset: the same 56 V charge at the end of a normal full charge, when it is due.
+  # Off until "Automatic full reset" is switched on; the interval can be changed in Home Assistant.
+  maint_auto_interval_days: '7'    # starting value, a guess; EG4 advises a reset every 1-3 months
+  maint_auto_settle_s: '150'       # must stay below yambms_cutoff_timer
+  maint_auto_max_delta_v: '0.045'  # the packs stop balancing at 0.040 V
+  maint_auto_retry_h: '18'         # wait this long after an automatic start, whatever its result
+  maint_auto_discharge_a: '20'     # stop if the bank discharges more than this...
+  maint_auto_discharge_min: '15'   # ...for this long
   # EG4 brand 1 CAN additions (packages/custom/yambms_eg4_can.yaml)
   eg4_pack_frame_gap_ms: '20'      # pack data answer: time between frames; adjustable in Home Assistant
   eg4_rsd_hold_s: '30'             # E-stop relay stays closed this long after the last 0x300

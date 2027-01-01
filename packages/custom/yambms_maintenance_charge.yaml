@@ -17,11 +17,28 @@
 #                clear within seconds, so each pack's is remembered for the whole run,
 #   * abort    : any cell >= ${maint_abort_cell_v} V, or the pack guard trips,
 #   * timeout  : after ${maint_max_hours} h; the result then names the packs that never went full,
-#   * or you switch it off. Reboot also ends it (restore_mode ALWAYS_OFF).
+#   * or you switch it off. Reboot also ends it (restore_mode ALWAYS_OFF). The settings to go back
+#     to are kept in flash, so a reboot in the middle does not leave the bank at ${maint_bulk_v} V.
+# When it is complete YamBMS goes to Float, as after a normal full charge.
 # Turning OFF restores the Bulk voltage and Auto CVL state that were set before it started.
 # The reason is published in "Maintenance charge result".
 #
-# Vars (substitutions): maint_bulk_v, maint_abort_cell_v, maint_hold_min, maint_max_hours
+# AUTOMATIC FULL RESET ("Automatic full reset", ships OFF): the same charge, started by YamBMS itself
+# at the end of a normal full charge. Nothing outside YamBMS is told or asked: whoever decides to fill
+# the bank (Predbat, solar) still decides when. It starts only if all of this has been true for
+# ${maint_auto_settle_s} s, just before the normal charge would end:
+#   * status is Cut-Off and no pack is balancing,
+#   * all 12 packs are online and no pack's cell spread is above ${maint_auto_max_delta_v} V,
+#   * "Days since full reset" (the pack that waited longest) has reached "Full reset interval", or is
+#     unknown because a pack was never seen full,
+#   * no automatic start in the last ${maint_auto_retry_h} h, pack guard and RSD latch clear.
+# A charge that ends at the EOC timer with a pack still balancing does not count: it never steps up.
+# An automatic run also stops if the bank discharges at more than ${maint_auto_discharge_a} A for
+# ${maint_auto_discharge_min} min before all packs went full, for example when the cheap hours end.
+#
+# Vars (substitutions): maint_bulk_v, maint_abort_cell_v, maint_hold_min, maint_max_hours,
+#   maint_auto_interval_days, maint_auto_settle_s (must stay below yambms_cutoff_timer),
+#   maint_auto_max_delta_v, maint_auto_retry_h, maint_auto_discharge_a, maint_auto_discharge_min
 
 globals:
   - id: maint_started_ms
@@ -33,12 +50,29 @@ globals:
   - id: maint_full_packs          # bit 0 = BMS 1 ... bit 11 = BMS 12: went full during this run
     type: uint16_t
     initial_value: '0'
+  - id: maint_active              # kept in flash: still true after a boot = the run was cut off
+    type: bool
+    restore_value: true
+    initial_value: 'false'
   - id: maint_saved_bulk_v
     type: float
+    restore_value: true
     initial_value: 'NAN'
   - id: maint_saved_auto_cvl
     type: bool
+    restore_value: true
     initial_value: 'true'
+  - id: maint_is_auto             # this run was started by "Automatic full reset"
+    type: bool
+    initial_value: 'false'
+  - id: maint_last_auto_s         # UTC of the last automatic start
+    type: uint32_t
+    restore_value: true
+    initial_value: '0'
+  - id: maint_last_full_s         # UTC at which each pack last said it was full
+    type: uint32_t[12]
+    restore_value: true
+    initial_value: '{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}'
   - id: maint_stop_reason
     type: std::string
     initial_value: '"stopped by user"'
@@ -50,7 +84,46 @@ text_sensor:
     device_id: yambms_yambms${yambms_id}
     icon: mdi:battery-sync
 
+sensor:
+  - platform: template
+    name: "Days since full reset"
+    id: maint_days_since_reset
+    device_id: yambms_yambms${yambms_id}
+    icon: mdi:calendar-clock
+    unit_of_measurement: d
+    accuracy_decimals: 1
+    state_class: measurement
+    update_interval: 60s
+    lambda: |-
+      const auto t = id(my_time).utcnow();
+      if (!t.is_valid()) return {};
+      return yambms_eg4::days_since_reset(id(maint_last_full_s), 12, (uint32_t) t.timestamp);
+
+number:
+  - platform: template
+    name: "Full reset interval"
+    id: maint_auto_interval
+    device_id: yambms_yambms${yambms_id}
+    icon: mdi:calendar-refresh
+    unit_of_measurement: d
+    min_value: 1
+    max_value: 90
+    step: 1
+    initial_value: ${maint_auto_interval_days}
+    restore_value: true
+    optimistic: true
+    mode: "${yambms_input_number_mode}"
+    entity_category: config
+
 switch:
+  - platform: template
+    name: "Automatic full reset"
+    id: maint_auto
+    device_id: yambms_yambms${yambms_id}
+    icon: mdi:battery-clock
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    entity_category: config
   - platform: template
     name: "Maintenance charge"
     id: maint_charge
@@ -60,6 +133,7 @@ switch:
     restore_mode: ALWAYS_OFF
     turn_on_action:
       - lambda: |-
+          if (id(maint_started_ms) != 0) return;      // already running: keep the saved settings
           if (id(pack_guard_tripped_flag)) {
             ESP_LOGW("maint", "Refused: pack guard is tripped");
             id(maint_stop_reason) = "refused: pack guard tripped";
@@ -67,7 +141,8 @@ switch:
           }
           id(maint_saved_bulk_v) = id(yambms${yambms_id}_bulk_voltage).state;
           id(maint_saved_auto_cvl) = id(yambms${yambms_id}_switch_auto_cvl).state;
-          id(maint_started_ms) = millis();
+          id(maint_active) = true;
+          id(maint_started_ms) = std::max<uint32_t>(millis(), 1);
           id(maint_all_full_since_ms) = 0;
           id(maint_full_packs) = 0;
           id(maint_stop_reason) = "stopped by user";
@@ -85,6 +160,8 @@ switch:
             return;
           }
           id(maint_started_ms) = 0;
+          id(maint_is_auto) = false;
+          id(maint_active) = false;
           if (!std::isnan(id(maint_saved_bulk_v))) {
             auto call = id(yambms${yambms_id}_bulk_voltage).make_call();
             call.set_value(id(maint_saved_bulk_v));
@@ -96,6 +173,62 @@ switch:
           ESP_LOGW("maint", "Maintenance charge ended: %s", id(maint_stop_reason).c_str());
 
 interval:
+  # After a boot: a run that was cut off left its voltage and Auto CVL in flash. Put them back.
+  - interval: 1s
+    then:
+      - lambda: |-
+          static bool checked = false;
+          if (checked || !id(yambms${yambms_id}_bulk_voltage).has_state()) return;
+          checked = true;
+          if (!id(maint_active) || id(maint_started_ms) != 0) return;
+          float v = id(maint_saved_bulk_v);
+          if (std::isnan(v)) v = ${yambms_bulk_v};
+          auto call = id(yambms${yambms_id}_bulk_voltage).make_call();
+          call.set_value(v);
+          call.perform();
+          if (id(maint_saved_auto_cvl)) id(yambms${yambms_id}_switch_auto_cvl).turn_on();
+          id(yambms${yambms_id}_switch_force_bulk).turn_off();
+          id(maint_active) = false;
+          id(maint_result).publish_state("ABORTED: the board restarted");
+          ESP_LOGW("maint", "A maintenance charge was cut off by a restart: bulk back to %.1f V", v);
+
+  # When was each pack last full (any charge), and the automatic start
+  - interval: 1s
+    then:
+      - lambda: |-
+          const auto t = id(my_time).utcnow();
+          if (!t.is_valid()) return;                  // no clock: no dates, no automatic start
+          const uint32_t now_s = (uint32_t) t.timestamp;
+          // EDIT THESE LISTS if the number of packs changes
+          sensor::Sensor *prot[] = { id(bms1_protection_bitmask), id(bms2_protection_bitmask), id(bms3_protection_bitmask), id(bms4_protection_bitmask), id(bms5_protection_bitmask), id(bms6_protection_bitmask), id(bms7_protection_bitmask), id(bms8_protection_bitmask), id(bms9_protection_bitmask), id(bms10_protection_bitmask), id(bms11_protection_bitmask), id(bms12_protection_bitmask) };
+          sensor::Sensor *delta[] = { id(bms1_delta_cell_voltage), id(bms2_delta_cell_voltage), id(bms3_delta_cell_voltage), id(bms4_delta_cell_voltage), id(bms5_delta_cell_voltage), id(bms6_delta_cell_voltage), id(bms7_delta_cell_voltage), id(bms8_delta_cell_voltage), id(bms9_delta_cell_voltage), id(bms10_delta_cell_voltage), id(bms11_delta_cell_voltage), id(bms12_delta_cell_voltage) };
+          binary_sensor::BinarySensor *onl[] = { id(bms1_online_status), id(bms2_online_status), id(bms3_online_status), id(bms4_online_status), id(bms5_online_status), id(bms6_online_status), id(bms7_online_status), id(bms8_online_status), id(bms9_online_status), id(bms10_online_status), id(bms11_online_status), id(bms12_online_status) };
+          float spread[12];
+          for (int i = 0; i < 12; i++) {
+            const bool online = onl[i]->has_state() && onl[i]->state;
+            spread[i] = online ? delta[i]->state : NAN;
+            if (online && !std::isnan(prot[i]->state) && ((uint32_t) prot[i]->state & 0x1000)
+                && yambms_eg4::stamp_full(id(maint_last_full_s)[i], now_s))
+              ESP_LOGI("maint", "Pack %d is full", i + 1);
+          }
+
+          static yambms_eg4::HoldTimer ready;
+          const uint32_t since_auto = now_s - id(maint_last_auto_s);
+          const bool ok = id(maint_auto).state && !id(maint_charge).state
+              && id(yambms${yambms_id}_var_charge_status) == "Cut-Off"
+              && id(yambms${yambms_id}_equalizing).has_state() && !id(yambms${yambms_id}_equalizing).state
+              && !id(pack_guard_tripped_flag) && !id(eg4_rsd_latched)
+              && (id(maint_last_auto_s) == 0 || since_auto >= ${maint_auto_retry_h} * 3600UL)
+              && yambms_eg4::reset_due(yambms_eg4::days_since_reset(id(maint_last_full_s), 12, now_s),
+                                       id(maint_auto_interval).state)
+              && yambms_eg4::packs_even(spread, 12, ${maint_auto_max_delta_v});
+          if (!ready.update(ok, millis(), ${maint_auto_settle_s} * 1000UL)) return;
+          ready.reset();
+          id(maint_last_auto_s) = now_s;
+          ESP_LOGW("maint", "Packs are even and a full reset is due: stepping up to ${maint_bulk_v} V");
+          id(maint_charge).turn_on();
+          id(maint_is_auto) = id(maint_started_ms) != 0;
+
   # Hold YamBMS in Bulk and never let it report 100 % while the event runs
   - interval: 1s
     then:
@@ -128,6 +261,12 @@ interval:
           if (!id(maint_charge).state || id(maint_started_ms) == 0) return;
           const uint32_t now = millis();
           std::string reason;
+          bool complete = false;
+          static yambms_eg4::HoldTimer discharging;
+          const bool interrupted = discharging.update(
+              id(maint_is_auto) && id(maint_full_packs) != 0x0FFF
+                  && id(yambms${yambms_id}_current).state < -(${maint_auto_discharge_a}),
+              now, ${maint_auto_discharge_min} * 60000UL);
 
           const float max_cell = id(yambms${yambms_id}_max_cell_voltage).state;
           if (!std::isnan(max_cell) && max_cell >= ${maint_abort_cell_v})
@@ -145,6 +284,12 @@ interval:
             for (int i = 0; i < 12; i++)
               if (!(id(maint_full_packs) & (1u << i))) reason += " " + std::to_string(i + 1);
           }
+          else if (interrupted)
+          {
+            reason = "stopped: the bank is discharging - not full yet: BMS";
+            for (int i = 0; i < 12; i++)
+              if (!(id(maint_full_packs) & (1u << i))) reason += " " + std::to_string(i + 1);
+          }
           else {
             const uint16_t missing = 0x0FFF & ~id(maint_full_packs);
             if (missing == 0) {
@@ -152,12 +297,17 @@ interval:
                 id(maint_all_full_since_ms) = now;
                 ESP_LOGW("maint", "All packs went full - holding ${maint_hold_min} min for balancing");
                 id(maint_result).publish_state("all packs went full, holding");
-              } else if (now - id(maint_all_full_since_ms) >= ${maint_hold_min} * 60000UL)
+              } else if (now - id(maint_all_full_since_ms) >= ${maint_hold_min} * 60000UL) {
                 reason = "complete: all packs went full + ${maint_hold_min} min hold";
+                complete = true;
+              }
             }
           }
 
           if (!reason.empty()) {
             id(maint_stop_reason) = reason;
             id(maint_charge).turn_off();
+            discharging.reset();
+            // A finished run is a finished charge: Float, and 100 % may be sent
+            if (complete) id(yambms${yambms_id}_script_eoc).execute();
           }
