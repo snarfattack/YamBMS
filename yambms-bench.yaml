@@ -11,7 +11,7 @@ packages:
 
 substitutions:
   fork_url: https://github.com/snarfattack/YamBMS
-  fork_ref: flexboss21-v4
+  fork_ref: flexboss21-v5
   web_server_username: !secret web_server_username
   web_server_password: !secret web_server_password
   hostname: 'yambms-bench'

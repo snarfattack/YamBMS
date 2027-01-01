@@ -166,6 +166,33 @@ This is the preferred mode with YamBMS.
 
 `MODE 2`. If every JK-BMS are set as SLAVES (all of them), the ESP code will act as MASTER. So, if ESP code does not detect any REAL MASTER in the network, it will act as a MASTER. Remember to adapt DIP switches and the YAML (addresses) as well. Changing the addreses of the devices does not affect to the historic data gathered from that device, because the config is based on the NAME of the device and not on the address of the device. So, change the address, but not the name. In this mode, ESP will gather all the information (cell info, device settings and device info). If anytime, a REAL MASTER arrives to the network, ESP will detect it and will stop acting as MASTER.
 
+## Modbus controller read (read-only)
+
+`bms_combine_JK_RS485_Modbus_controller_standard.yaml` reads each pack as a plain Modbus RTU server with function 03, using ESPHome's own `modbus_controller` : no `jk_rs485` component, no sniffer, and nothing is ever written to the BMS.
+
+> [!NOTE]
+> `MODE 2` stays the recommended mode : it reads the device info and lets YamBMS change the BMS settings. Use the Modbus controller read only if :
+> - the packs are reached through a network gateway that only carries standard Modbus : the `jk_rs485` components exchange JK frames that are not Modbus ;
+> - UART2 does not switch to protocol `001` (JK firmware >= V19.10, see the warning at the top of this page) ;
+> - you want a read-only node, that never writes to the BMS.
+
+| Mode | Packages | Component | Port | Notes |
+|---|---|---|---|---|
+| `MODE 1` | `bms_combine_JK_RS485_Modbus_sniffer.yaml` + `bms_combine_JK_RS485_Modbus_bms_*.yaml` | `jk_rs485_sniffer` + `jk_rs485_bms` | RS485-2 | A JK-BMS at DIP `0` is the master, the ESP listens. No device info for the master. |
+| `MODE 2` | `bms_combine_JK_RS485_Modbus_sniffer.yaml` + `bms_combine_JK_RS485_Modbus_bms_*.yaml` | `jk_rs485_sniffer` + `jk_rs485_bms` | RS485-2 | Recommended. Every pack at DIP `1` to `15`, the ESP is the master : cell info, settings and device info. |
+| Modbus controller | `bms_combine_JK_RS485_Modbus_controller_standard.yaml` | ESPHome `modbus_controller` | RS485-1 (recommended) or RS485-2 | Read-only. No device info, no switches or numbers. |
+
+- One master per bus : this node must be the only Modbus client on the bus it reads, or every client must go through one Modbus gateway that takes turns.
+- RS485-1 (UART1) is recommended : wire the packs' RS485-1 ports as one RS485 bus and set UART1 to protocol **001 - JK BMS RS485 Modbus V1.0** from the JK app (115200 ; **013** is the same at 9600). The RS485-2 parallel bus stays free, so a JK master or a sniffer node can keep running there. To wire the RS485-1 ports as one bus, a passive RJ45 splitter with all its ports in parallel works (tested with four packs) : one patch cable from each pack's RS485-1 jack to the splitter, and the splitter's lead to the node or the gateway. Such a splitter connects all eight pins of the packs together, not only the RS485 pair.
+- RS485-2 (UART2) also carries protocol `001`, but only works with no JK master (no pack at DIP `0`) and no `jk_rs485` component on that bus. It is not tested yet.
+- DIP switches : every pack at `1` to `15`, each pack answers at its DIP address. On RS485-2 a pack at DIP `0` is the JK master and cannot be read. Whether UART1 answers at address `0` is not verified : ESPHome's `modbus_controller` refuses address `0` unless `allow_broadcast_read: true` is set, which this package does not do. Keep every pack read this way at `1` to `15`.
+- Give the hub a `turnaround_time` of `50ms` : JK-PB packs miss most requests sent right after another pack's reply (10 of 12 at 0.3 ms, measured through a gateway).
+- Each update reads three blocks per pack (`0x1200` cells, `0x128A` live values and alarms, `0x1004` settings), decoded by byte offset : the JK-PB addresses its Modbus registers by byte, not by 16-bit word. With the 50 ms turnaround, a request takes about 70 ms, so with many packs raise `bms_update_interval` : 15 packs need more than the default 3 s.
+- It reads cell voltages, voltage, current, power, temperatures (MOS and T1-T5), SOC, SOH, remaining and full charge capacity, cycles, balancing, the charge and discharge state, the alarm word (`errors bitmask hex`) and the main protections (UVP/UVPR/OVP/OVPR, balance trigger, max charge and discharge current, capacity setting).
+- It does not read the device info frame (name, hardware and software version, serial), so an inverter protocol that names each pack (EG4) shows `Battery_ID_NN`.
+
+Example : [RP_BMS_example_JK-PB_RS485_Modbus_controller.yaml](../../examples/single-node/RP_BMS_example_JK-PB_RS485_Modbus_controller.yaml). The header of [bms_combine_JK_RS485_Modbus_controller_standard.yaml](../../packages/bms/bms_combine_JK_RS485_Modbus_controller_standard.yaml) shows the `tcp_uart` hub for a gateway. More on the JK-PB Modbus registers : [phinix-org/Multiple-JK-BMS-by-Modbus-RS485](https://github.com/phinix-org/Multiple-JK-BMS-by-Modbus-RS485).
+
 ## JK-PB RS485 functions
 
 ### Broadcasting JK-PB settings to all BMS
@@ -180,9 +207,11 @@ When enabled, this function synchronizes the settings of all your BMS connected 
 > During the `Bulk` phase the YamBMS `SoC` cannot be more than `98%`.
 > When the battery is fully charged, the average `SoC` of your BMS will be sent.
 
-### Solution 1
+### Solution 1 (recommended)
 
 The simplest solution is to disable the **Charging Float Mode** switch to disable the new **SoC 100% reset logic** described below in **Solution 2**. Your BMS will simply use the **SOC 100% V.** value, and the SoC will be reset to 100% as soon as a cell reaches this value.
+
+This is the recommended setting with YamBMS. With **Charging Float Mode** enabled, each JK-PB runs its own end of charge logic : the pack voltage must stay above `RCV` for the `RCV timer` before the SoC is reset to 100%. That logic only looks at voltage and time, never at the current, and it expects the charger to follow its `RCV`. With YamBMS the inverter follows YamBMS, which ends the charge with its own [Cut-Off logic](Charging_logic.md), so the two logics do not coordinate and YamBMS can end the charge before the `RCV timer` has run out. With **Charging Float Mode** disabled, YamBMS is the only end of charge logic, and each BMS resets its SoC during the charge.
 
 ![Image](../../images/BMS_JK-PB_Charging_Float_Mode.png "BMS JK-PB Charging Float Mode")
 
@@ -198,11 +227,16 @@ If you are instructing `YamBMS` to Bulk charge at `3.5V/cell`, configure the `JK
 
 This will reset the `SoC` to `100%` faster.
 
+This only works if the `RCV timer` runs out before `YamBMS` ends the charge :
+
+* **`RCV` must be clearly below the Bulk voltage.** The timer only starts once the pack voltage is above `RCV`. Below the Bulk voltage, it starts during the voltage rise, well before the `Cut-Off` phase. With `RCV` equal to the Bulk voltage, it only starts at the very end of the charge, or never if the inverter holds the voltage slightly below the requested value.
+* **The `RCV timer` must be shorter than the time the pack stays above `RCV`.** With `RCV` equal to the Bulk voltage, that time is roughly the cut-off timer (`yambms_cutoff_timer`, `180s` by default), shorter than the `0.1` hour used above. This is why lowering `RCV` works better than shortening the timer.
+
 The `SoC` at the end of charge is easy to understand, it's the average `SoC` of your BMS, but it won't go higher than `98%` until charging is complete.
 
 Then, when charging is complete before switching to `Float`, `YamBMS` will again send the average `SoC` of your BMS, which is assumed to have reached `100%`. It's up to you to ensure this is the case by configuring your BMS.
 
-On the `YamBMS` side, disabling the `EOC Timer` (which will end charging after max `30min` in the `Cut-Off` phase without waiting for all `cells` to be `equalized`) will prolong charging until all your `cells` are `equalized` and the active balancer is no longer working for `60s`. This can give more time to the `JK-PB` to reset to `100%`.
+On the `YamBMS` side, disabling the `EOC Timer` (which will end charging after max `30min` in the `Cut-Off` phase without waiting for all `cells` to be `equalized`) will prolong charging until all your `cells` are `equalized` and the active balancer is no longer working for the duration of the cut-off timer (`yambms_cutoff_timer`, `180s` by default). This can give more time to the `JK-PB` to reset to `100%`.
 
 ![Image](../../images/BMS_JK-PB_SoC_100pct_Logic.png "Broadcasting JK-PB settings to all BMS")
 

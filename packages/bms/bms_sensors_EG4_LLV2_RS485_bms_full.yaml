@@ -1,5 +1,5 @@
-# Updated : 2026.11.19
-# Version : 2.0.8
+# Updated : 2026.12.26
+# Version : 2.0.10
 # GitHub  : https://github.com/RAR/esphome-eg4-bms
 
 # YamBMS ( Yet another multi-BMS Merging Solution )
@@ -129,7 +129,8 @@ sensor:
       id: bms${bms_id}_capacity_remaining_ah
       device_id: bms_${bms_id}
       name: "remaining capacity"
-    designed_capacity:   # v1.2.0 reads full_capacity from another register
+    # EG4 build: the design capacity (0x25), as before v1.2.0. full_capacity now reads 0x1F-0x20
+    designed_capacity:
       id: bms${bms_id}_battery_capacity
       device_id: bms_${bms_id}
       name: "total capacity"
@@ -271,6 +272,7 @@ sensor:
       device_id: bms_${bms_id}
       name: "protection bitmask"
     balancing_bitmask:   # register 0x26, the pack's own signal: bit 0 = cell 1
+      id: bms${bms_id}_balancing_bitmask
       device_id: bms_${bms_id}
       name: "balancing cells raw"
     min_voltage_cell:
@@ -368,6 +370,7 @@ text_sensor:
       device_id: bms_${bms_id}
       name: "model"
     firmware_version:
+      id: bms${bms_id}_firmware_version
       device_id: bms_${bms_id}
       name: "version"
     serial_number:

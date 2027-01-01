@@ -250,6 +250,7 @@ canbus:
               sensor::Sensor *nmin[N] = {id(bms1_min_voltage_cell), id(bms2_min_voltage_cell), id(bms3_min_voltage_cell), id(bms4_min_voltage_cell), id(bms5_min_voltage_cell), id(bms6_min_voltage_cell), id(bms7_min_voltage_cell), id(bms8_min_voltage_cell), id(bms9_min_voltage_cell), id(bms10_min_voltage_cell), id(bms11_min_voltage_cell), id(bms12_min_voltage_cell)};
               sensor::Sensor *prot[N] = {id(bms1_protection_bitmask), id(bms2_protection_bitmask), id(bms3_protection_bitmask), id(bms4_protection_bitmask), id(bms5_protection_bitmask), id(bms6_protection_bitmask), id(bms7_protection_bitmask), id(bms8_protection_bitmask), id(bms9_protection_bitmask), id(bms10_protection_bitmask), id(bms11_protection_bitmask), id(bms12_protection_bitmask)};
               sensor::Sensor *warn[N] = {id(bms1_warnings_bitmask), id(bms2_warnings_bitmask), id(bms3_warnings_bitmask), id(bms4_warnings_bitmask), id(bms5_warnings_bitmask), id(bms6_warnings_bitmask), id(bms7_warnings_bitmask), id(bms8_warnings_bitmask), id(bms9_warnings_bitmask), id(bms10_warnings_bitmask), id(bms11_warnings_bitmask), id(bms12_warnings_bitmask)};
+              text_sensor::TextSensor *fw[N] = {id(bms1_firmware_version), id(bms2_firmware_version), id(bms3_firmware_version), id(bms4_firmware_version), id(bms5_firmware_version), id(bms6_firmware_version), id(bms7_firmware_version), id(bms8_firmware_version), id(bms9_firmware_version), id(bms10_firmware_version), id(bms11_firmware_version), id(bms12_firmware_version)};
               yambms_eg4::Pack p[N];
               yambms_eg4::Bank bank;
               for (size_t i = 0; i < N; i++) {
@@ -275,6 +276,7 @@ canbus:
                 p[i].cell_min_number = nmin[i]->state;
                 p[i].protection = prot[i]->state;
                 p[i].warnings = warn[i]->state;
+                p[i].firmware = fw[i]->state;
               }
               bank.charge_voltage = id(yambms${yambms_id}_requested_charge_voltage).state;
               bank.discharge_voltage = id(yambms${yambms_id}_requested_discharge_voltage).state;

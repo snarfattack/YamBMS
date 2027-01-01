@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace yambms_eg4 {
@@ -42,6 +43,7 @@ struct Pack {
   float cell_min_number{NAN};      // 1-16
   float protection{NAN};           // register 0x1B
   float warnings{NAN};             // register 0x1A
+  std::string firmware;            // as the pack reports it, e.g. "Z02T06"
 };
 
 struct Bank {
@@ -80,6 +82,27 @@ inline uint16_t alarm_bits(float reg) {
   if (r & 0x0020) out |= 0x0080;             // discharge over current
   if (r & 0x0010) out |= 0x0100;             // charge over current
   return out;
+}
+
+// "Z02T06" -> 2, 6: the last two numbers in the text. Left alone if it has fewer, or they don't fit.
+inline void parse_version(const std::string &text, uint8_t &major, uint8_t &minor) {
+  unsigned found[2] = {0, 0};
+  int n = 0;
+  for (size_t i = 0; i < text.size();) {
+    if (text[i] < '0' || text[i] > '9') {
+      i++;
+      continue;
+    }
+    unsigned v = 0;
+    for (; i < text.size() && text[i] >= '0' && text[i] <= '9'; i++)
+      if (v <= 255) v = v * 10 + (text[i] - '0');
+    found[0] = found[1];
+    found[1] = v;
+    n++;
+  }
+  if (n < 2 || found[0] > 255 || found[1] > 255 || (found[0] == 0 && found[1] == 0)) return;
+  major = found[0];
+  minor = found[1];
 }
 
 // Everything the inverter would act on must be present.
@@ -146,8 +169,9 @@ inline std::vector<Frame> build_answer(const Pack *packs, size_t n, const Bank &
           d[1] = cold + 1;
           d[2] = (uint8_t) scale_u16(p.cell_max_number, 1.0f);
           d[3] = (uint8_t) scale_u16(p.cell_min_number, 1.0f);
-          d[4] = 0x05;  // version as sent by the Z02T05 master
+          d[4] = 0x05;  // 2.05, as sent by the Z02T05 master, until the pack's own version is known
           d[5] = 0x02;
+          parse_version(p.firmware, d[5], d[4]);
           break;
         case 0x4A0: {
           static const uint8_t NAME[8] = {'B', 'a', 't', 't', 'e', 'r', 'y', '_'};

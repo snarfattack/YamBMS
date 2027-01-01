@@ -1,5 +1,5 @@
-# Updated : 2026.07.30
-# Version : 1.4.1
+# Updated : 2026.12.31
+# Version : 1.4.3
 # GitHub  : https://github.com/Sleeper85/esphome-yambms
 
 # YamBMS ( Yet another multi-BMS Merging Solution )
@@ -56,6 +56,7 @@ packages:
 esp32:
   variant: esp32s3
   flash_size: 8MB
+  flash_mode: dio # use Dual IO (dio) instead of Quad IO (qio) to prevent boot loop after flashing
   cpu_frequency: 240MHz
   framework:
     type: esp-idf
@@ -63,9 +64,6 @@ esp32:
       loop_task_stack_size: ${loop_task_stack_size}
 
 esphome:
-  platformio_options:
-    board_build.flash_mode: dio             # use Dual IO (dio) instead of Quad IO (qio) to prevent boot loop after flashing
-    board_upload.maximum_ram_size: 524288   # total size of the internal RAM in bits, it's the same for all ESP32-S3 ( 512KB )
   on_boot:
     - priority: 600
       then:
@@ -97,7 +95,7 @@ logger:
 # +--------------------------------------+
 
 spi:
-  - id: atom_spi_bus
+  - id: board_spi_bus
     clk_pin: 15
     mosi_pin: 21
 
@@ -149,7 +147,7 @@ display:
   # Resolution : 128x128px
   # ST7735 is natively supported by mipi_spi (https://esphome.io/components/display/mipi_spi/),
   - platform: mipi_spi
-    spi_id: atom_spi_bus
+    spi_id: board_spi_bus
     id: my_display
     model: ST7735
     cs_pin: 14

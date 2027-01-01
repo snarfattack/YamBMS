@@ -1,5 +1,5 @@
-# Updated : 2026.08.28
-# Version : 1.1.4
+# Updated : 2026.12.09
+# Version : 1.1.5
 # GitHub  : https://github.com/Sleeper85/esphome-yambms
 
 # YamBMS ( Yet another multi-BMS Merging Solution )
@@ -21,7 +21,16 @@
 
 packages:
   bms_sensors: !include bms_sensors_EG4_LLV2_RS485_bms_full.yaml
-  bms_fake_equalizing: !include bms_options_fake_equalizing.yaml
+  # The ZTR serial number is the same on every pack, so only the firmware is used
+  bms_identity: !include
+    file: bms_identity.yaml
+    vars:
+      bms_firmware_sensor: 'firmware_version'
+  # EG4 build: these packs do report balancing (register 0x26), so that is used instead of the inference
+  bms_fake_equalizing: !include
+    file: bms_options_fake_equalizing.yaml
+    vars:
+      bms_balancing_flag_sensor: 'balancing_bitmask'
   bms_combine: !include
     file: bms_combine.yaml
     vars:
